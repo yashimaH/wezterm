@@ -1,10 +1,37 @@
-use crate::selection::{Selection, SelectionCoordinate, SelectionMode, SelectionRange, SelectionX};
+use crate::selection::{Selection, SelectionCoordinate, SelectionMode, SelectionRange};
 use ::window::WindowOps;
 use mux::pane::{Pane, PaneId};
 use std::cell::RefMut;
+use std::ops::Range;
 use std::sync::Arc;
 use termwiz::surface::Line;
-use wezterm_term::StableRowIndex;
+use wezterm_term::{ClickPosition, StableRowIndex};
+
+pub(super) struct MousePosition {
+    pub click: ClickPosition,
+    pub stable_row: StableRowIndex,
+    /// Columns occupied by the grapheme under the pointer.
+    pub columns: Range<usize>,
+}
+
+impl MousePosition {
+    fn selection_column(&self, mode: SelectionMode, column_width: isize) -> usize {
+        match mode {
+            SelectionMode::Cell | SelectionMode::Block => {
+                // A drag selects through a grapheme once it crosses its midpoint.
+                let offset = (self.click.column - self.columns.start) as isize * column_width
+                    + self.click.x_pixel_offset;
+                if offset * 2 < self.columns.len() as isize * column_width {
+                    self.columns.start
+                } else {
+                    self.columns.end
+                }
+            }
+            // Double clicks and semantic selections target the grapheme itself.
+            _ => self.columns.start,
+        }
+    }
+}
 
 impl super::TermWindow {
     pub fn selection(&self, pane_id: PaneId) -> RefMut<'_, Selection> {
@@ -34,9 +61,8 @@ impl super::TermWindow {
                 for (idx, phys) in line.physical_lines.iter().enumerate() {
                     let this_row = line.first_row + idx as StableRowIndex;
                     if this_row >= first_row && this_row < last_row {
-                        let last_phys_idx = phys.len().saturating_sub(1);
-                        let cols = sel.cols_for_row(this_row, rectangular);
-                        let last_col_idx = cols.end.saturating_sub(1).min(last_phys_idx);
+                        let cols = sel.cols_for_row(this_row, rectangular, phys);
+                        last_was_wrapped = cols.end >= phys.len() && phys.last_cell_was_wrapped();
                         let mut col_span = phys.columns_as_line(cols);
                         let seqno = col_span.current_seqno();
                         // Only trim trailing whitespace if we are the last line
@@ -48,12 +74,6 @@ impl super::TermWindow {
                         result
                             .last_mut()
                             .map(|line| line.append_line(col_span, seqno));
-
-                        last_was_wrapped = last_col_idx == last_phys_idx
-                            && phys
-                                .get_cell(last_col_idx)
-                                .map(|c| c.attrs().wrapped())
-                                .unwrap_or(false);
                     }
                 }
             }
@@ -84,9 +104,8 @@ impl super::TermWindow {
                 for (idx, phys) in line.physical_lines.iter().enumerate() {
                     let this_row = line.first_row + idx as StableRowIndex;
                     if this_row >= first_row && this_row < last_row {
-                        let last_phys_idx = phys.len().saturating_sub(1);
-                        let cols = sel.cols_for_row(this_row, rectangular);
-                        let last_col_idx = cols.end.saturating_sub(1).min(last_phys_idx);
+                        let cols = sel.cols_for_row(this_row, rectangular, phys);
+                        last_was_wrapped = cols.end >= phys.len() && phys.last_cell_was_wrapped();
                         let col_span = phys.columns_as_str(cols);
                         // Only trim trailing whitespace if we are the last line
                         // in a wrapped sequence
@@ -95,12 +114,6 @@ impl super::TermWindow {
                         } else {
                             s.push_str(&col_span);
                         }
-
-                        last_was_wrapped = last_col_idx == last_phys_idx
-                            && phys
-                                .get_cell(last_col_idx)
-                                .map(|c| c.attrs().wrapped())
-                                .unwrap_or(false);
                     }
                 }
             }
@@ -116,73 +129,35 @@ impl super::TermWindow {
         self.window.as_ref().unwrap().invalidate();
     }
 
+    fn mouse_selection_coordinate(
+        &self,
+        pane_id: PaneId,
+        mode: SelectionMode,
+    ) -> Option<(SelectionCoordinate, ClickPosition)> {
+        let state = self.pane_state(pane_id);
+        let position = state.mouse_terminal_coords.as_ref()?;
+        let column = position.selection_column(mode, self.render_metrics.cell_size.width);
+        Some((
+            SelectionCoordinate::x_y(column, position.stable_row),
+            position.click,
+        ))
+    }
+
     pub fn extend_selection_at_mouse_cursor(&mut self, mode: SelectionMode, pane: &Arc<dyn Pane>) {
         self.selection(pane.pane_id()).seqno = pane.get_current_seqno();
-        let (position, y) = match self.pane_state(pane.pane_id()).mouse_terminal_coords {
-            Some(coords) => coords,
-            None => return,
+        let Some((cursor, click)) = self.mouse_selection_coordinate(pane.pane_id(), mode) else {
+            return;
         };
-        let x = position.column;
         match mode {
             SelectionMode::Cell | SelectionMode::Block => {
-                // Origin is the cell in which the selection action started. E.g. the cell
-                // that had the mouse over it when the left mouse button was pressed
-                let origin = self
-                    .selection(pane.pane_id())
-                    .origin
-                    .unwrap_or(SelectionCoordinate::x_y(x, y));
-                self.selection(pane.pane_id()).origin = Some(origin);
-                self.selection(pane.pane_id()).rectangular = mode == SelectionMode::Block;
-
-                // Compute the start and end horizontall cell of the selection.
-                // The selection extent depends on the mouse cursor position in relation
-                // to the origin.
-                let (start_x, end_x) = if mode == SelectionMode::Block {
-                    if x >= origin.x {
-                        // If the selection is extending forwards from the origin,
-                        // it includes the origin
-                        (origin.x, SelectionX::Cell(x).saturating_sub(1))
-                    } else {
-                        // If the selection is extending backwards from the origin,
-                        // it doesn't include the origin
-                        (origin.x.saturating_sub(1), SelectionX::Cell(x))
-                    }
-                } else {
-                    if (x >= origin.x && y == origin.y) || y > origin.y {
-                        // If the selection is extending forwards from the origin, it includes the
-                        // origin and doesn't include the cell under the cursor. Note that the
-                        // reported cell here is offset by -50% from the real cell you see on the
-                        // screen, so this causes a visual cell on the screen to be selected when
-                        // the mouse moves over 50% of its width, which effectively means the next
-                        // cell is being reported here, hence it's excluded
-                        (origin.x, SelectionX::Cell(x).saturating_sub(1))
-                    } else {
-                        // If the selection is extending backwards from the origin, it doesn't
-                        // include the origin and includes the cell under the cursor, which has
-                        // the same effect as described above when going backwards
-                        (origin.x.saturating_sub(1), SelectionX::Cell(x))
-                    }
-                };
-
-                self.selection(pane.pane_id()).range =
-                    if mode == SelectionMode::Block && origin.x == x {
-                        // Ignore rectangle selections with a width of zero
-                        None
-                    } else if origin.x != x || origin.y != y {
-                        // Only considers a selection if the cursor moved from the origin point
-                        Some(
-                            SelectionRange::start(SelectionCoordinate {
-                                x: start_x,
-                                y: origin.y,
-                            })
-                            .extend(SelectionCoordinate { x: end_x, y }),
-                        )
-                    } else {
-                        None
-                    };
+                let mut selection = self.selection(pane.pane_id());
+                let origin = *selection.origin.get_or_insert(cursor);
+                selection.rectangular = mode == SelectionMode::Block;
+                selection.range =
+                    SelectionRange::between_boundaries(origin, cursor, selection.rectangular);
             }
             SelectionMode::Word => {
-                let end_word = SelectionRange::word_around(SelectionCoordinate::x_y(x, y), &**pane);
+                let end_word = SelectionRange::word_around(cursor, &**pane);
 
                 let start_coord = self
                     .selection(pane.pane_id())
@@ -196,7 +171,7 @@ impl super::TermWindow {
                 self.selection(pane.pane_id()).rectangular = false;
             }
             SelectionMode::Line => {
-                let end_line = SelectionRange::line_around(SelectionCoordinate::x_y(x, y), &**pane);
+                let end_line = SelectionRange::line_around(cursor, &**pane);
 
                 let start_coord = self
                     .selection(pane.pane_id())
@@ -210,7 +185,7 @@ impl super::TermWindow {
                 self.selection(pane.pane_id()).rectangular = false;
             }
             SelectionMode::SemanticZone => {
-                let end_word = SelectionRange::zone_around(SelectionCoordinate::x_y(x, y), &**pane);
+                let end_word = SelectionRange::zone_around(cursor, &**pane);
 
                 let start_coord = self
                     .selection(pane.pane_id())
@@ -228,9 +203,9 @@ impl super::TermWindow {
         let dims = pane.get_dimensions();
 
         // Scroll viewport when mouse mouves out of its vertical bounds
-        if position.row == 0 && position.y_pixel_offset < 0 {
-            self.set_viewport(pane.pane_id(), Some(y.saturating_sub(1)), dims);
-        } else if position.row >= dims.viewport_rows as i64 {
+        if click.row == 0 && click.y_pixel_offset < 0 {
+            self.set_viewport(pane.pane_id(), Some(cursor.y.saturating_sub(1)), dims);
+        } else if click.row >= dims.viewport_rows as i64 {
             let top = self
                 .get_viewport(pane.pane_id())
                 .unwrap_or(dims.physical_top);
@@ -241,43 +216,150 @@ impl super::TermWindow {
     }
 
     pub fn select_text_at_mouse_cursor(&mut self, mode: SelectionMode, pane: &Arc<dyn Pane>) {
-        let (x, y) = match self.pane_state(pane.pane_id()).mouse_terminal_coords {
-            Some(coords) => (coords.0.column, coords.1),
-            None => return,
+        let Some((cursor, _)) = self.mouse_selection_coordinate(pane.pane_id(), mode) else {
+            return;
         };
         match mode {
             SelectionMode::Line => {
-                let start = SelectionCoordinate::x_y(x, y);
-                let selection_range = SelectionRange::line_around(start, &**pane);
+                let selection_range = SelectionRange::line_around(cursor, &**pane);
 
-                self.selection(pane.pane_id()).origin = Some(start);
+                self.selection(pane.pane_id()).origin = Some(cursor);
                 self.selection(pane.pane_id()).range = Some(selection_range);
                 self.selection(pane.pane_id()).rectangular = false;
             }
             SelectionMode::Word => {
-                let selection_range =
-                    SelectionRange::word_around(SelectionCoordinate::x_y(x, y), &**pane);
+                let selection_range = SelectionRange::word_around(cursor, &**pane);
 
                 self.selection(pane.pane_id()).origin = Some(selection_range.start);
                 self.selection(pane.pane_id()).range = Some(selection_range);
                 self.selection(pane.pane_id()).rectangular = false;
             }
             SelectionMode::SemanticZone => {
-                let selection_range =
-                    SelectionRange::zone_around(SelectionCoordinate::x_y(x, y), &**pane);
+                let selection_range = SelectionRange::zone_around(cursor, &**pane);
 
                 self.selection(pane.pane_id()).origin = Some(selection_range.start);
                 self.selection(pane.pane_id()).range = Some(selection_range);
                 self.selection(pane.pane_id()).rectangular = false;
             }
             SelectionMode::Cell | SelectionMode::Block => {
-                self.selection(pane.pane_id())
-                    .begin(SelectionCoordinate::x_y(x, y));
+                self.selection(pane.pane_id()).begin(cursor);
                 self.selection(pane.pane_id()).rectangular = mode == SelectionMode::Block;
             }
         }
 
         self.selection(pane.pane_id()).seqno = pane.get_current_seqno();
         self.window.as_ref().unwrap().invalidate();
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn point(line: &Line, pixel: usize, mode: SelectionMode) -> SelectionCoordinate {
+        const WIDTH: usize = 10;
+        let column = pixel / WIDTH;
+        let position = MousePosition {
+            click: ClickPosition {
+                column,
+                row: 0,
+                x_pixel_offset: (pixel % WIDTH) as isize,
+                y_pixel_offset: 0,
+            },
+            stable_row: 0,
+            columns: line.cell_at_column(column).unwrap().columns(),
+        };
+        SelectionCoordinate::x_y(position.selection_column(mode, WIDTH as isize), 0)
+    }
+
+    #[test]
+    fn drag_across_graphemes() {
+        let line: Line = "a日👩‍💻b".into();
+        for mode in [SelectionMode::Cell, SelectionMode::Block] {
+            let block = mode == SelectionMode::Block;
+            let at = |pixel| point(&line, pixel, mode);
+            assert_eq!(at(4).x, 0);
+            assert_eq!(at(5).x, 1);
+            assert_eq!(at(19).x, 1);
+            assert_eq!(at(20).x, 3);
+            assert_eq!(at(39).x, 3);
+            assert_eq!(at(40).x, 5);
+            assert!(SelectionRange::between_boundaries(at(5), at(19), block).is_none());
+            for (start, end) in [(19, 40), (40, 19)] {
+                let selection =
+                    SelectionRange::between_boundaries(at(start), at(end), block).unwrap();
+                let cols = selection.cols_for_row(0, block, &line);
+                assert_eq!(cols, 1..5);
+                assert_eq!(line.columns_as_str(cols), "日👩‍💻");
+            }
+        }
+    }
+
+    #[test]
+    fn double_click_targets_the_word_on_both_halves() {
+        let line: Line = "我的文档 next".into();
+        let logical = mux::pane::LogicalLine {
+            physical_lines: vec![line.clone()],
+            logical: line.clone(),
+            first_row: 0,
+        };
+        for pixel in 0..80 {
+            let cursor = point(&line, pixel, SelectionMode::Word);
+            let selection = SelectionRange::word_on_line(cursor, &logical, " ");
+            let cols = selection.cols_for_row(0, false, &line);
+            assert_eq!(cols, 0..8);
+            assert_eq!(line.columns_as_str(cols), "我的文档");
+        }
+    }
+
+    #[test]
+    fn word_across_wrapped_rows() {
+        let line = mux::pane::LogicalLine {
+            physical_lines: vec!["a 日".into(), "本語 b".into()],
+            logical: "a 日本語 b".into(),
+            first_row: 0,
+        };
+        let cursor = point(&line.physical_lines[0], 39, SelectionMode::Word);
+        let selection = SelectionRange::word_on_line(cursor, &line, " ");
+        assert_eq!(
+            selection.cols_for_row(0, false, &line.physical_lines[0]),
+            2..usize::MAX
+        );
+        assert_eq!(
+            selection.cols_for_row(1, false, &line.physical_lines[1]),
+            0..4
+        );
+    }
+
+    #[test]
+    fn drag_to_start_of_next_line_excludes_that_line() {
+        let line: Line = "👩‍💻".into();
+        let a = SelectionCoordinate::x_y(0, 0);
+        let b = SelectionCoordinate::x_y(0, 1);
+        for (start, end) in [(a, b), (b, a)] {
+            let selection = SelectionRange::between_boundaries(start, end, false).unwrap();
+            assert_eq!(selection.cols_for_row(0, false, &line), 0..usize::MAX);
+            assert_eq!(selection.cols_for_row(1, false, &line), 0..0);
+            assert!(SelectionRange::between_boundaries(start, end, true).is_none());
+        }
+    }
+
+    #[test]
+    fn rectangle_includes_whole_cells_on_intermediate_rows() {
+        let selection = SelectionRange::between_boundaries(
+            SelectionCoordinate::x_y(4, 2),
+            SelectionCoordinate::x_y(2, 0),
+            true,
+        )
+        .unwrap();
+        let ascii: Line = "abcdef".into();
+        let wide: Line = "a日👩‍💻b".into();
+        assert_eq!(selection.cols_for_row(0, true, &ascii), 2..4);
+        let cols = selection.cols_for_row(1, true, &wide);
+        assert_eq!(cols, 1..5);
+        assert_eq!(wide.columns_as_str(cols.clone()), "日👩‍💻");
+        assert_eq!(wide.columns_as_line(cols).as_str(), "日👩‍💻");
+        assert_eq!(selection.cols_for_row(2, true, &ascii), 2..4);
+        assert_eq!(selection.cols_for_row(3, true, &wide), 0..0);
     }
 }
