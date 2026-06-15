@@ -6,37 +6,47 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - workflow_disabled
+      - dogfood
     paths:
       - '**/*.rs'
-      - '.github/workflows/nix_continuous.yml'
+      - '**/Cargo.lock'
+      - '**/Cargo.toml'
+      - '.github/workflows/nix-continuous.yml'
       - 'nix/**'
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    if: github.repository == 'wezterm/wezterm'
+    if: github.repository == 'yashimaH/wezterm'
+    env:
+      # `secrets` is only available in a job-level `env`, not in any `if`.
+      # Expose it as a plain env var so the steps below can gate on it.
+      HAS_CACHIX: ${{ secrets.CACHIX_AUTH_TOKEN != '' && vars.CACHIX_CACHE_NAME != '' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install nix
-        uses: DeterminateSystems/determinate-nix-action@v3.21.1
+        uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3.25.0
 
       - name: Cache build artifacts
-        uses: DeterminateSystems/flakehub-cache-action@v3
+        uses: DeterminateSystems/flakehub-cache-action@8b985f8a10a3b496a5d0373e30c8d3eeecb7f412 # v3.25.0
 
       - name: Check flake inputs
-        # note: waiting for a release with node24 upgrade
-        # see: https://github.com/DeterminateSystems/flake-checker-action/pull/110
-        uses: DeterminateSystems/flake-checker-action@main
+        uses: DeterminateSystems/flake-checker-action@786422608c7bded2bbc9741ad9f91356842bf520 # v14
         with:
           flake-lock-path: ./nix/flake.lock
           ignore-missing-flake-lock: false
 
+      - name: Warn when Cachix is not configured
+        if: ${{ env.HAS_CACHIX != 'true' }}
+        run: |
+          echo "::warning title=Cachix disabled::Set the CACHIX_CACHE_NAME repository variable and the CACHIX_AUTH_TOKEN repository secret to push build results to Cachix."
+
       - name: Setup Cachix
-        uses: cachix/cachix-action@v16
+        if: ${{ env.HAS_CACHIX == 'true' }}
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
         with:
-          name: wezterm
+          name: ${{ vars.CACHIX_CACHE_NAME }}
           authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
 
       - name: Build default package
@@ -44,8 +54,8 @@ jobs:
           nix build ./nix --json > result.json
 
       - name: Push to Cachix
-        if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        if: ${{ env.HAS_CACHIX == 'true' }}
         run: |
           cat result.json \
           | jq -r '.[].outputs | to_entries[].value' \
-          | cachix push wezterm
+          | cachix push "${{ vars.CACHIX_CACHE_NAME }}"
