@@ -92,10 +92,7 @@ impl ClusteredLine {
         let mut cells = Vec::with_capacity(self.len());
 
         for c in self.iter() {
-            cells.push(c.as_cell());
-            for _ in 1..c.width() {
-                cells.push(Cell::blank_with_attrs(c.attrs().clone()));
-            }
+            c.append_to(&mut cells);
         }
 
         cells
