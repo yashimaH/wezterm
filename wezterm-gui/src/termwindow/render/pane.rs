@@ -375,9 +375,9 @@ impl crate::TermWindow {
                     line: &&mut Line,
                 ) -> anyhow::Result<()> {
                     let stable_row = stable_top + line_idx as StableRowIndex;
-                    let selrange = self
-                        .selrange
-                        .map_or(0..0, |sel| sel.cols_for_row(stable_row, self.rectangular));
+                    let selrange = self.selrange.map_or(0..0, |sel| {
+                        sel.cols_for_row(stable_row, self.rectangular, line)
+                    });
                     // Constrain to the pane width!
                     let selrange = selrange.start..selrange.end.min(self.dims.cols);
 

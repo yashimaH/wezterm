@@ -27,7 +27,7 @@ use crate::termwindow::render::{
     LineToElementShapeItem,
 };
 use crate::termwindow::webgpu::WebGpuState;
-use ::wezterm_term::input::{ClickPosition, MouseButton as TMB};
+use ::wezterm_term::input::MouseButton as TMB;
 use ::window::*;
 use anyhow::{anyhow, ensure, Context};
 use config::keyassignment::{
@@ -204,7 +204,7 @@ pub struct PaneState {
     pub overlay: Option<OverlayState>,
 
     bell_start: Option<Instant>,
-    pub mouse_terminal_coords: Option<(ClickPosition, StableRowIndex)>,
+    mouse_terminal_coords: Option<selection::MousePosition>,
 }
 
 /// Data used when synchronously formatting pane and window titles

@@ -92,10 +92,7 @@ impl ClusteredLine {
         let mut cells = vec![];
 
         for c in self.iter() {
-            cells.push(c.as_cell());
-            for _ in 1..c.width() {
-                cells.push(Cell::blank_with_attrs(c.attrs().clone()));
-            }
+            c.append_to(&mut cells);
         }
 
         cells
@@ -112,7 +109,7 @@ impl ClusteredLine {
 
         for cell in iter {
             len += cell.width();
-            last_cell_width = NonZeroU8::new(1);
+            last_cell_width = NonZeroU8::new(cell.width() as u8);
 
             if cell.width() > 1 {
                 any_double = true;

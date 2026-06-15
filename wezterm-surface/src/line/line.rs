@@ -178,9 +178,7 @@ impl Line {
         seqno: SequenceNo,
     ) -> Line {
         let mut line = Self::from_text(s, attrs, seqno, None);
-        line.cells_mut()
-            .last_mut()
-            .map(|cell| cell.attrs_mut().set_wrapped(true));
+        line.set_last_cell_was_wrapped(true, seqno);
         line
     }
 
@@ -669,42 +667,55 @@ impl Line {
             return DoubleClickRange::Range(click_col..click_col);
         }
 
-        let mut lower = click_col;
-        let mut upper = click_col;
-
-        // TODO: look back and look ahead for cells that are hidden by
-        // a preceding multi-wide cell
-        let cells = self.visible_cells().collect::<Vec<_>>();
-        for cell in &cells {
-            if cell.cell_index() < click_col {
-                continue;
-            }
+        // Track the start of the current word until we reach the clicked
+        // grapheme. Any column it occupies identifies the same word.
+        let mut start = 0;
+        let mut cells = self.visible_cells();
+        while let Some(cell) = cells.next() {
+            let columns = cell.columns();
             if !is_word(cell.str()) {
+                if columns.contains(&click_col) {
+                    break;
+                }
+                start = columns.end;
+            } else if columns.contains(&click_col) {
+                let last = cells
+                    .take_while(|c| is_word(c.str()))
+                    .last()
+                    .unwrap_or(cell);
+                let range = start..last.columns().end;
+                return if range.end >= len && last.attrs().wrapped() {
+                    DoubleClickRange::RangeWithWrap(range)
+                } else {
+                    DoubleClickRange::Range(range)
+                };
+            }
+        }
+        DoubleClickRange::Range(click_col..click_col)
+    }
+
+    /// Expand a non-empty selection to include the entire grapheme at
+    /// either edge. Preserve virtual columns beyond the end of the line.
+    pub fn expand_to_cell_boundaries(&self, mut range: Range<usize>) -> Range<usize> {
+        let len = self.len();
+        if range.is_empty() || range.start >= len || (range.start == 0 && range.end >= len) {
+            return range;
+        }
+
+        for cell in self.visible_cells() {
+            let columns = cell.columns();
+            if columns.contains(&range.start) {
+                range.start = columns.start;
+                if range.end >= len {
+                    break;
+                }
+            }
+            if columns.end >= range.end {
+                range.end = columns.end;
                 break;
             }
-            upper = cell.cell_index() + 1;
         }
-        for cell in cells.iter().rev() {
-            if cell.cell_index() > click_col {
-                continue;
-            }
-            if !is_word(cell.str()) {
-                break;
-            }
-            lower = cell.cell_index();
-        }
-
-        if upper > lower
-            && upper >= len
-            && cells
-                .last()
-                .map(|cell| cell.attrs().wrapped())
-                .unwrap_or(false)
-        {
-            DoubleClickRange::RangeWithWrap(lower..upper)
-        } else {
-            DoubleClickRange::Range(lower..upper)
-        }
+        range
     }
 
     /// Returns a substring from the line.
@@ -731,16 +742,9 @@ impl Line {
             if c.cell_index() >= range.end {
                 break;
             }
-            cells.push(c.as_cell());
+            c.append_to(&mut cells);
         }
-        Self {
-            bits: LineBits::NONE,
-            cells: CellStorage::V(VecStorage::new(cells)),
-            seqno: self.current_seqno(),
-            zones: vec![],
-            #[cfg(feature = "appdata")]
-            appdata: Mutex::new(None),
-        }
+        Self::from_cells(cells, self.current_seqno())
     }
 
     /// If we're about to modify a cell obscured by a double-width
@@ -1040,6 +1044,13 @@ impl Line {
             .find(|cell| cell.cell_index() == cell_index)
     }
 
+    /// Return the visible cell that owns this column, even for a column
+    /// covered by a preceding wide grapheme.
+    pub fn cell_at_column(&self, column: usize) -> Option<CellRef<'_>> {
+        self.visible_cells()
+            .find(|cell| cell.columns().contains(&column))
+    }
+
     pub fn cluster(&self, bidi_hint: Option<ParagraphDirectionHint>) -> Vec<CellCluster> {
         CellCluster::make_cluster(self.len(), self.visible_cells(), bidi_hint)
     }
@@ -1106,9 +1117,13 @@ impl Line {
             return;
         }
 
-        let cells = self.coerce_vec_storage();
-        if let Some(cell) = cells.last_mut() {
-            cell.attrs_mut().set_wrapped(wrapped);
+        // The last storage slot may be padding. Mark the same visible cell
+        // that last_cell_was_wrapped and word selection will read.
+        let last = self.visible_cells().last().map(|cell| cell.cell_index());
+        if let Some(idx) = last {
+            self.coerce_vec_storage()[idx]
+                .attrs_mut()
+                .set_wrapped(wrapped);
         }
     }
 
@@ -1120,10 +1135,7 @@ impl Line {
         match &mut self.cells {
             CellStorage::V(cells) => {
                 for cell in other.visible_cells() {
-                    cells.push(cell.as_cell());
-                    for _ in 1..cell.width() {
-                        cells.push(Cell::new(' ', cell.attrs().clone()));
-                    }
+                    cell.append_to(cells);
                 }
             }
             CellStorage::C(cl) => {
