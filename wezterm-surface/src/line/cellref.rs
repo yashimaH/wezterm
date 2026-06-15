@@ -1,4 +1,6 @@
+use alloc::vec::Vec;
 use core::hash::{Hash, Hasher};
+use core::ops::Range;
 use wezterm_cell::{Cell, CellAttributes};
 use wezterm_char_props::emoji::Presentation;
 
@@ -21,6 +23,12 @@ impl<'a> CellRef<'a> {
         match self {
             Self::ClusterRef { cell_index, .. } | Self::CellRef { cell_index, .. } => *cell_index,
         }
+    }
+
+    /// The terminal columns occupied by this grapheme, including any padding.
+    pub fn columns(&self) -> Range<usize> {
+        let start = self.cell_index();
+        start..start + self.width().max(1)
     }
 
     pub fn str(&self) -> &str {
@@ -60,6 +68,14 @@ impl<'a> CellRef<'a> {
             Self::ClusterRef {
                 text, width, attrs, ..
             } => Cell::new_grapheme_with_width(text, *width, (*attrs).clone()),
+        }
+    }
+
+    /// Preserve column indices when materializing visible cells in a vector.
+    pub(crate) fn append_to(&self, cells: &mut Vec<Cell>) {
+        cells.push(self.as_cell());
+        for _ in 1..self.width() {
+            cells.push(Cell::blank_with_attrs(self.attrs().clone()));
         }
     }
 
