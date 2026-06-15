@@ -106,6 +106,85 @@ fn double_click_range_bounds() {
     assert_eq!(r, DoubleClickRange::Range(200..200));
 }
 
+/// Double-clicking a run of wide (2-cell) characters must include the full
+/// width of the trailing character, otherwise the last glyph is left
+/// half-selected. <https://github.com/wezterm/wezterm/issues/6733>
+#[test]
+fn double_click_range_wide() {
+    // "日本語" occupies 6 columns (each character is 2 cells wide).
+    let line: Line = "日本語".into();
+    assert_eq!(line.len(), 6);
+    // Clicking on any of its columns should select all 6 columns, so that the
+    // final wide character's second column (index 5) is included.
+    for click_col in 0..6 {
+        let r = line.compute_double_click_range(click_col, |_| true);
+        assert_eq!(r, DoubleClickRange::Range(0..6));
+    }
+}
+
+#[test]
+fn double_click_mixed_graphemes() {
+    let line: Line = "a 日本👩‍💻 b".into();
+    let mut compressed = line.clone();
+    compressed.compress_for_scrollback();
+    for line in [&line, &compressed] {
+        for col in 2..8 {
+            assert_eq!(
+                line.compute_double_click_range(col, |s| s != " "),
+                DoubleClickRange::Range(2..8)
+            );
+        }
+        assert_eq!(
+            line.compute_double_click_range(8, |s| s != " "),
+            DoubleClickRange::Range(8..8)
+        );
+    }
+}
+
+#[test]
+fn double_click_wrapped_wide_grapheme() {
+    let mut line: Line = "a 日".into();
+    let mut compressed = line.clone();
+    compressed.compress_for_scrollback();
+    for line in [&mut line, &mut compressed] {
+        line.set_last_cell_was_wrapped(true, SEQ_ZERO);
+        assert_eq!(
+            line.compute_double_click_range(3, |s| s != " "),
+            DoubleClickRange::RangeWithWrap(2..4)
+        );
+        line.set_last_cell_was_wrapped(false, SEQ_ZERO);
+        assert!(!line.last_cell_was_wrapped());
+    }
+}
+
+#[test]
+fn grapheme_columns() {
+    let line: Line = "e\u{301}日👩‍💻b".into();
+    let mut compressed = line.clone();
+    compressed.compress_for_scrollback();
+    for line in [&line, &compressed] {
+        for span in [0..1, 1..3, 3..5, 5..6] {
+            for col in span.clone() {
+                assert_eq!(line.cell_at_column(col).unwrap().columns(), span);
+                assert_eq!(line.expand_to_cell_boundaries(col..col + 1), span);
+                assert_eq!(line.expand_to_cell_boundaries(col..col), col..col);
+            }
+        }
+        assert!(line.cell_at_column(6).is_none());
+        assert_eq!(line.expand_to_cell_boundaries(2..4), 1..5);
+        assert_eq!(line.expand_to_cell_boundaries(4..usize::MAX), 3..usize::MAX);
+        assert_eq!(line.expand_to_cell_boundaries(7..10), 7..10);
+    }
+}
+
+#[test]
+fn copy_wide_graphemes_as_line() {
+    let line: Line = "a日👩‍💻b".into();
+    let copied = line.columns_as_line(1..6);
+    assert_eq!(copied.len(), 5);
+    assert_eq!(copied.as_str(), "日👩‍💻b");
+}
+
 #[test]
 fn cluster_representation_basic() {
     let line: Line = "hello".into();
@@ -193,7 +272,7 @@ C(
         ],
         len: 23,
         last_cell_width: Some(
-            1,
+            2,
         ),
     },
 )
