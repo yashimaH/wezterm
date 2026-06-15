@@ -85,20 +85,16 @@ impl super::TermWindow {
             .max(0)
             / self.render_metrics.cell_size.height) as i64;
 
-        let x = (event
+        // Keep the column under the pointer. Only a selection needs to
+        // choose between the leading and trailing edges of a grapheme.
+        let mut x_pixel_offset = event
             .coords
             .x
-            .sub((padding_left + border.left.get() as f32) as isize)
-            .max(0) as f32)
-            / self.render_metrics.cell_size.width as f32;
-        let x = if !pane.is_mouse_grabbed() {
-            // Round the x coordinate so that we're a bit more forgiving of
-            // the horizontal position when selecting cells
-            x.round()
-        } else {
-            x
+            .sub((padding_left + border.left.get() as f32) as isize);
+        let x = (x_pixel_offset.max(0) / self.render_metrics.cell_size.width) as usize;
+        if x > 0 {
+            x_pixel_offset %= self.render_metrics.cell_size.width;
         }
-        .trunc() as usize;
 
         let mut y_pixel_offset = event
             .coords
@@ -107,14 +103,6 @@ impl super::TermWindow {
             .sub(first_line_offset);
         if y > 0 {
             y_pixel_offset = y_pixel_offset.max(0) % self.render_metrics.cell_size.height;
-        }
-
-        let mut x_pixel_offset = event
-            .coords
-            .x
-            .sub((padding_left + border.left.get() as f32) as isize);
-        if x > 0 {
-            x_pixel_offset = x_pixel_offset.max(0) % self.render_metrics.cell_size.width;
         }
 
         self.last_mouse_coords = (x, y);
@@ -776,45 +764,44 @@ impl super::TermWindow {
             .unwrap_or(dims.physical_top)
             + row as StableRowIndex;
 
-        self.pane_state(pane.pane_id())
-            .mouse_terminal_coords
-            .replace((
-                ClickPosition {
+        pane.apply_hyperlinks(stable_row..stable_row + 1, &self.config.hyperlink_rules);
+
+        struct MouseHit {
+            position: super::selection::MousePosition,
+            link: Option<Arc<Hyperlink>>,
+        }
+
+        impl WithPaneLines for MouseHit {
+            fn with_lines_mut(&mut self, stable_top: StableRowIndex, lines: &mut [&mut Line]) {
+                if stable_top != self.position.stable_row {
+                    return;
+                }
+                if let Some(line) = lines.first() {
+                    if let Some(cell) = line.cell_at_column(self.position.click.column) {
+                        self.position.columns = cell.columns();
+                        self.link = cell.attrs().hyperlink().cloned();
+                    }
+                }
+            }
+        }
+
+        let mut hit = MouseHit {
+            position: super::selection::MousePosition {
+                click: ClickPosition {
                     column,
                     row,
                     x_pixel_offset,
                     y_pixel_offset,
                 },
                 stable_row,
-            ));
-
-        pane.apply_hyperlinks(stable_row..stable_row + 1, &self.config.hyperlink_rules);
-
-        struct FindCurrentLink {
-            current: Option<Arc<Hyperlink>>,
-            stable_row: StableRowIndex,
-            column: usize,
-        }
-
-        impl WithPaneLines for FindCurrentLink {
-            fn with_lines_mut(&mut self, stable_top: StableRowIndex, lines: &mut [&mut Line]) {
-                if stable_top == self.stable_row {
-                    if let Some(line) = lines.get(0) {
-                        if let Some(cell) = line.get_cell(self.column) {
-                            self.current = cell.attrs().hyperlink().cloned();
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut find_link = FindCurrentLink {
-            current: None,
-            stable_row,
-            column,
+                // Empty space past the text behaves like single-column cells.
+                columns: column..column + 1,
+            },
+            link: None,
         };
-        pane.with_lines_mut(stable_row..stable_row + 1, &mut find_link);
-        let new_highlight = find_link.current;
+        pane.with_lines_mut(stable_row..stable_row + 1, &mut hit);
+        self.pane_state(pane.pane_id()).mouse_terminal_coords = Some(hit.position);
+        let new_highlight = hit.link;
 
         match (self.current_highlight.as_ref(), new_highlight) {
             (Some(old_link), Some(new_link)) if Arc::ptr_eq(&old_link, &new_link) => {
