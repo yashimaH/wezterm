@@ -6,7 +6,7 @@ use mux::pane::Pane;
 use std::cmp::Ordering;
 use std::ops::Range;
 use termwiz::surface::line::DoubleClickRange;
-use termwiz::surface::SequenceNo;
+use termwiz::surface::{Line, SequenceNo};
 use wezterm_term::{SemanticZone, StableRowIndex};
 
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
@@ -165,19 +165,27 @@ pub struct SelectionRange {
     pub end: SelectionCoordinate,
 }
 
-fn is_double_click_word(s: &str) -> bool {
-    match s.chars().count() {
-        1 => !config::configuration().selection_word_boundary.contains(s),
-        0 => false,
-        _ => true,
-    }
-}
-
 impl SelectionRange {
-    /// Create a new range that starts at the specified location
-    pub fn start(start: SelectionCoordinate) -> Self {
-        let end = start;
-        Self { start, end }
+    /// Convert the two boundaries of a mouse drag to inclusive coordinates.
+    pub fn between_boundaries(
+        mut start: SelectionCoordinate,
+        mut end: SelectionCoordinate,
+        rectangular: bool,
+    ) -> Option<Self> {
+        if start.x == end.x && (rectangular || start.y == end.y) {
+            return None;
+        }
+        let forward = if rectangular || start.y == end.y {
+            start.x < end.x
+        } else {
+            start.y < end.y
+        };
+        if forward {
+            end.x = end.x.saturating_sub(1);
+        } else {
+            start.x = start.x.saturating_sub(1);
+        }
+        Some(Self { start, end })
     }
 
     /// Computes the selection range for the line around the specified coords
@@ -240,33 +248,45 @@ impl SelectionRange {
     /// Computes the selection range for the word around the specified coords
     pub fn word_around(start: SelectionCoordinate, pane: &dyn Pane) -> Self {
         for logical in pane.get_logical_lines(start.y..start.y + 1) {
-            if !logical.contains_y(start.y) {
-                continue;
-            }
-
-            if let SelectionX::Cell(start_x) = start.x {
-                let start_idx = logical.xy_to_logical_x(start_x, start.y);
-                return match logical
-                    .logical
-                    .compute_double_click_range(start_idx, is_double_click_word)
-                {
-                    DoubleClickRange::RangeWithWrap(click_range)
-                    | DoubleClickRange::Range(click_range) => {
-                        let (start_y, start_x) =
-                            logical.logical_x_to_physical_coord(click_range.start);
-                        let (end_y, end_x) =
-                            logical.logical_x_to_physical_coord(click_range.end - 1);
-                        Self {
-                            start: SelectionCoordinate::x_y(start_x, start_y),
-                            end: SelectionCoordinate::x_y(end_x, end_y),
-                        }
-                    }
-                };
+            if logical.contains_y(start.y) {
+                return Self::word_on_line(
+                    start,
+                    &logical,
+                    &config::configuration().selection_word_boundary,
+                );
             }
         }
-
-        // Shouldn't happen, but return a reasonable fallback
         Self { start, end: start }
+    }
+
+    pub fn word_on_line(
+        start: SelectionCoordinate,
+        line: &mux::pane::LogicalLine,
+        boundaries: &str,
+    ) -> Self {
+        let SelectionX::Cell(x) = start.x else {
+            return Self { start, end: start };
+        };
+        let column = line.xy_to_logical_x(x, start.y);
+        let is_word = |s: &str| match s.chars().count() {
+            1 => !boundaries.contains(s),
+            0 => false,
+            _ => true,
+        };
+        let range = match line.logical.compute_double_click_range(column, is_word) {
+            DoubleClickRange::RangeWithWrap(range) | DoubleClickRange::Range(range) => range,
+        };
+        if range.is_empty() {
+            // A word separator has no word range. Select just that cell.
+            return Self { start, end: start };
+        }
+
+        let (start_y, start_x) = line.logical_x_to_physical_coord(range.start);
+        let (end_y, end_x) = line.logical_x_to_physical_coord(range.end - 1);
+        Self {
+            start: SelectionCoordinate::x_y(start_x, start_y),
+            end: SelectionCoordinate::x_y(end_x, end_y),
+        }
     }
 
     /// Extends the current selection by unioning it with another selection range
@@ -283,14 +303,6 @@ impl SelectionRange {
         Self {
             start: start.start,
             end: end.end,
-        }
-    }
-
-    /// Returns an extended selection that it ends at the specified location
-    pub fn extend(&self, end: SelectionCoordinate) -> Self {
-        Self {
-            start: self.start,
-            end,
         }
     }
 
@@ -314,45 +326,29 @@ impl SelectionRange {
         norm.start.y..norm.end.y + 1
     }
 
-    /// Yields a range representing the selected columns for the specified row.
-    /// Note that the range may include `usize::MAX` for some rows; this
-    /// indicates that the selection extends to the end of that row.
-    /// Since this struct has no knowledge of line length, it cannot be
-    /// more precise than that.
-    /// Must be called on a normalized range!
-    pub fn cols_for_row(&self, row: StableRowIndex, rectangular: bool) -> Range<usize> {
+    /// Resolve the selection against each physical line for both rendering
+    /// and copying. A rectangle can cut through different graphemes on each row.
+    pub fn cols_for_row(
+        &self,
+        row: StableRowIndex,
+        rectangular: bool,
+        line: &Line,
+    ) -> Range<usize> {
         let norm = self.normalize();
-
-        if rectangular {
-            if row < norm.start.y || row > norm.end.y {
-                0..0
-            } else {
-                if norm.start.x <= norm.end.x {
-                    norm.start.x.range(norm.end.x.saturating_add(1))
-                } else {
-                    norm.end.x.range(norm.start.x.saturating_add(1))
-                }
-            }
-        } else {
-            if row < norm.start.y || row > norm.end.y {
-                0..0
-            } else if norm.start.y == norm.end.y {
-                // A single line selection
-                if norm.start.x <= norm.end.x {
-                    norm.start.x.range(norm.end.x.saturating_add(1))
-                } else {
-                    norm.end.x.range(norm.start.x.saturating_add(1))
-                }
-            } else if row == norm.end.y {
-                // last line of multi-line
-                SelectionX::Cell(0).range(norm.end.x.saturating_add(1))
-            } else if row == norm.start.y {
-                // first line of multi-line
-                norm.start.x.range(SelectionX::Cell(usize::MAX))
-            } else {
-                // some "middle" line of multi-line
-                0..usize::MAX
-            }
+        if row < norm.start.y || row > norm.end.y {
+            return 0..0;
         }
+        let cols = if rectangular || norm.start.y == norm.end.y {
+            let left = norm.start.x.min(norm.end.x);
+            let right = norm.start.x.max(norm.end.x);
+            left.range(right.saturating_add(1))
+        } else if row == norm.end.y {
+            SelectionX::Cell(0).range(norm.end.x.saturating_add(1))
+        } else if row == norm.start.y {
+            norm.start.x.range(SelectionX::Cell(usize::MAX))
+        } else {
+            return 0..usize::MAX;
+        };
+        line.expand_to_cell_boundaries(cols)
     }
 }
