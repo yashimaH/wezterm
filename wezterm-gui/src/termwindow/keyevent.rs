@@ -5,7 +5,10 @@ use ::window::{
 use anyhow::Context;
 use config::keyassignment::{KeyAssignment, KeyTableEntry};
 use mux::pane::{Pane, PerformAssignmentResult};
+use mux::tab::TabId;
+use mux::Mux;
 use smol::Timer;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use termwiz::input::KeyboardEncoding;
@@ -187,7 +190,171 @@ enum OnlyKeyBindings {
     No,
 }
 
+#[derive(Default)]
+pub(super) struct InputPassthrough {
+    // A tab keeps its mode across pane changes and reordering. Only the
+    // effective mode and handled key presses belong to the GUI window.
+    enabled_tabs: HashSet<TabId>,
+    pub(super) active: bool,
+    // Raw codes of the keys whose last press was handled by WezTerm rather
+    // than sent to the application. Entries last until the next new press,
+    // not until the release, because some releases never arrive (eg: macOS
+    // while Command is held) and X11 reports a release before every repeat.
+    handled_keys: HashMap<u32, HandledBy>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandledBy {
+    /// A binding that ran while passthrough was off. It may still switch the
+    /// mode later, because Lua callbacks are asynchronous.
+    Binding,
+    /// The mode changed. The repeats and release must not reach the
+    /// application or run any binding.
+    ModeSwitch,
+}
+
+/// What to do with a binding that matches a key press
+#[derive(Debug, PartialEq, Eq)]
+enum BindingUse {
+    Run,
+    /// The application received the original press, so it gets the repeat too
+    SendToApplication,
+    Consume,
+}
+
+/// True if performing `action` directly switches the mode
+fn switches_passthrough(action: &KeyAssignment) -> bool {
+    match action {
+        KeyAssignment::ToggleInputPassthrough => true,
+        KeyAssignment::Multiple(actions) => actions.iter().any(switches_passthrough),
+        _ => false,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum KeyRoute {
+    Bindings,
+    Passthrough,
+    Toggle,
+    Consume,
+}
+
+impl InputPassthrough {
+    fn toggle(&mut self, tab_id: TabId) {
+        if !self.enabled_tabs.remove(&tab_id) {
+            self.enabled_tabs.insert(tab_id);
+        }
+    }
+
+    fn select_tab(&mut self, tab_id: Option<TabId>) -> bool {
+        let active = tab_id.is_some_and(|id| self.enabled_tabs.contains(&id));
+        let changed = self.active != active;
+        self.active = active;
+        changed
+    }
+
+    pub(super) fn reset_tabs(&mut self) {
+        self.enabled_tabs.clear();
+    }
+
+    pub(super) fn retain_tabs(&mut self, mut live: impl FnMut(TabId) -> bool) {
+        self.enabled_tabs.retain(|&id| live(id));
+    }
+
+    /// `raw` is None for text without a physical key, such as an IME commit.
+    fn route_key(&mut self, raw: Option<&RawKeyEvent>, is_down: bool, is_toggle: bool) -> KeyRoute {
+        let is_new_press = is_down && !raw.is_some_and(|raw| raw.is_repeat);
+        if let Some(raw) = raw {
+            if is_new_press {
+                self.handled_keys.remove(&raw.raw_code);
+            } else if let Some(handled_by) = self.handled_keys.get_mut(&raw.raw_code) {
+                if self.active {
+                    // The application never saw the press
+                    *handled_by = HandledBy::ModeSwitch;
+                }
+                if *handled_by == HandledBy::ModeSwitch {
+                    return KeyRoute::Consume;
+                }
+            }
+        }
+        if !self.active {
+            // Entering the mode is an ordinary assignment, so that LEADER
+            // and key tables keep their usual precedence.
+            KeyRoute::Bindings
+        } else if is_new_press && is_toggle {
+            KeyRoute::Toggle
+        } else {
+            // A repeat can match the toggle after its modifiers are released,
+            // but the application already owns that press.
+            KeyRoute::Passthrough
+        }
+    }
+
+    /// Bindings normally repeat, but only a new press may switch the mode.
+    /// A repeat can match a different binding from the original press, once
+    /// its modifiers are released or LEADER or a key table is done.
+    fn binding_use(&self, raw: Option<&RawKeyEvent>, action: &KeyAssignment) -> BindingUse {
+        match raw {
+            Some(raw) if raw.is_repeat && switches_passthrough(action) => {
+                if self.handled_keys.contains_key(&raw.raw_code) {
+                    BindingUse::Consume
+                } else {
+                    BindingUse::SendToApplication
+                }
+            }
+            _ => BindingUse::Run,
+        }
+    }
+
+    /// Record that WezTerm handled a key press that wasn't sent to the
+    /// application.
+    fn key_handled(&mut self, raw: Option<&RawKeyEvent>, was_active: bool, is_active: bool) {
+        let Some(raw) = raw else { return };
+        if was_active != is_active {
+            self.handled_keys
+                .insert(raw.raw_code, HandledBy::ModeSwitch);
+        } else if !is_active && !raw.is_repeat {
+            // While active, only the bindings of an overlay such as copy mode
+            // can run, and those need to keep repeating.
+            self.handled_keys.insert(raw.raw_code, HandledBy::Binding);
+        }
+    }
+}
+
 impl super::TermWindow {
+    pub fn input_passthrough_active(&self) -> bool {
+        Mux::get()
+            .get_active_tab_for_window(self.mux_window_id)
+            .is_some_and(|tab| self.input_passthrough.enabled_tabs.contains(&tab.tab_id()))
+    }
+
+    pub(super) fn toggle_input_passthrough(&mut self) {
+        if let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) {
+            self.input_passthrough.toggle(tab.tab_id());
+            self.update_title_post_status();
+        }
+    }
+
+    // Tab changes can also come from the mux, without an ActivateTab action.
+    // Handled keys are kept until their next new press, even if the receiving
+    // tab has changed.
+    pub(super) fn sync_input_passthrough(&mut self, tab_id: Option<TabId>) {
+        if !self.input_passthrough.select_tab(tab_id) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(window) = &self.window {
+            window.set_input_passthrough(self.input_passthrough.active);
+        }
+        self.leader_is_down = None;
+        self.key_table_state.clear_stack();
+        self.last_mouse_click = None;
+        self.schedule_status_update();
+        if let Some(window) = &self.window {
+            window.invalidate();
+        }
+    }
+
     fn encode_win32_input(&self, pane: &Arc<dyn Pane>, key: &KeyEvent) -> Option<String> {
         if !self.config.allow_win32_input_mode
             || pane.get_keyboard_encoding() != KeyboardEncoding::Win32
@@ -214,6 +381,7 @@ impl super::TermWindow {
         keycode: &KeyCode,
         mods: Modifiers,
         only_key_bindings: OnlyKeyBindings,
+        use_window_bindings: bool,
     ) -> Option<(KeyTableEntry, Option<String>)> {
         if let Some(overlay) = self.pane_state(pane.pane_id()).overlay.as_mut() {
             if let Some((entry, table_name)) = overlay.key_table_state.lookup_key(
@@ -224,6 +392,11 @@ impl super::TermWindow {
             ) {
                 return Some((entry, table_name.map(|s| s.to_string())));
             }
+        }
+        // Local controls on a WezTerm overlay (such as copy mode) still
+        // work. The terminal below it never receives those keystrokes.
+        if !use_window_bindings {
+            return None;
         }
         if let Some((entry, table_name)) =
             self.key_table_state
@@ -244,11 +417,79 @@ impl super::TermWindow {
         raw_modifiers: Modifiers,
         leader_active: bool,
         leader_mod: Modifiers,
-        only_key_bindings: OnlyKeyBindings,
+        raw: Option<&RawKeyEvent>,
         is_down: bool,
         key_event: Option<&KeyEvent>,
     ) -> bool {
-        if is_down && !leader_active {
+        // Never consume an ordinary raw event here: it still needs IME
+        // processing and the normal terminal keyboard encoding.
+        let use_bindings = match self.input_passthrough.route_key(
+            raw,
+            is_down,
+            self.input_map.is_passthrough_toggle(keycode, raw_modifiers),
+        ) {
+            KeyRoute::Toggle => {
+                self.toggle_input_passthrough();
+                self.input_passthrough.key_handled(raw, true, false);
+                return true;
+            }
+            KeyRoute::Consume => return true,
+            KeyRoute::Bindings => true,
+            KeyRoute::Passthrough => false,
+        };
+
+        if is_down
+            && self.process_binding(
+                pane,
+                context,
+                keycode,
+                raw_modifiers,
+                leader_active,
+                leader_mod,
+                raw,
+                key_event,
+                use_bindings,
+            )
+        {
+            // The mode can also change through LEADER, a key table, Multiple,
+            // the command palette or by activating another tab. Compare the
+            // result rather than the action to cover them all.
+            let is_active = self.input_passthrough_active();
+            self.input_passthrough
+                .key_handled(raw, !use_bindings, is_active);
+            return true;
+        }
+
+        self.send_bypassing_compose(
+            pane,
+            context,
+            keycode,
+            raw_modifiers,
+            leader_active,
+            is_down,
+            key_event,
+        )
+    }
+
+    /// Returns true if the key press was handled by WezTerm itself
+    fn process_binding(
+        &mut self,
+        pane: &Arc<dyn Pane>,
+        context: &dyn WindowOps,
+        keycode: &KeyCode,
+        raw_modifiers: Modifiers,
+        leader_active: bool,
+        leader_mod: Modifiers,
+        raw: Option<&RawKeyEvent>,
+        key_event: Option<&KeyEvent>,
+        use_bindings: bool,
+    ) -> bool {
+        let only_key_bindings = if key_event.is_some() {
+            OnlyKeyBindings::No
+        } else {
+            OnlyKeyBindings::Yes
+        };
+        if !leader_active && use_bindings {
             // Check to see if this key-press is the leader activating
             if let Some(duration) = self.input_map.is_leader(&keycode, raw_modifiers) {
                 // Yes; record its expiration
@@ -268,69 +509,87 @@ impl super::TermWindow {
             }
         }
 
-        if is_down {
-            if only_key_bindings == OnlyKeyBindings::No {
-                if let Some(modal) = self.get_modal() {
-                    if let Key::Code(term_key) = self.win_key_code_to_termwiz_key_code(keycode) {
-                        match modal.key_down(term_key, raw_modifiers.remove_positional_mods(), self)
-                        {
-                            Ok(true) => return true,
-                            Ok(false) => {}
-                            Err(err) => {
-                                log::error!("Error dispatching key to modal: {err:#}");
-                                return true;
-                            }
+        if only_key_bindings == OnlyKeyBindings::No {
+            if let Some(modal) = self.get_modal() {
+                if let Key::Code(term_key) = self.win_key_code_to_termwiz_key_code(keycode) {
+                    match modal.key_down(term_key, raw_modifiers.remove_positional_mods(), self) {
+                        Ok(true) => return true,
+                        Ok(false) => {}
+                        Err(err) => {
+                            log::error!("Error dispatching key to modal: {err:#}");
+                            return true;
                         }
                     }
                 }
             }
+        }
 
-            if let Some((entry, table_name)) = self.lookup_key(
-                pane,
-                &keycode,
-                raw_modifiers | leader_mod,
-                only_key_bindings,
-            ) {
-                if self.config.debug_key_events {
-                    log::info!(
-                        "{}{:?} {:?} -> perform {:?}",
-                        match table_name {
-                            Some(name) => format!("table:{} ", name),
-                            None => String::new(),
-                        },
-                        keycode,
-                        raw_modifiers | leader_mod,
-                        entry.action,
-                    );
+        if let Some((entry, table_name)) = self.lookup_key(
+            pane,
+            &keycode,
+            raw_modifiers | leader_mod,
+            only_key_bindings,
+            use_bindings,
+        ) {
+            match self.input_passthrough.binding_use(raw, &entry.action) {
+                BindingUse::Run => {}
+                BindingUse::SendToApplication => return false,
+                BindingUse::Consume => return true,
+            }
+            if self.config.debug_key_events {
+                log::info!(
+                    "{}{:?} {:?} -> perform {:?}",
+                    match table_name {
+                        Some(name) => format!("table:{} ", name),
+                        None => String::new(),
+                    },
+                    keycode,
+                    raw_modifiers | leader_mod,
+                    entry.action,
+                );
+            }
+
+            self.key_table_state.did_process_key();
+            let handled = match self.perform_key_assignment(&pane, &entry.action) {
+                Ok(PerformAssignmentResult::Handled) => true,
+                Err(_) => true,
+                Ok(_) => false,
+            };
+
+            if handled {
+                context.invalidate();
+
+                if leader_active {
+                    // A successful leader key-lookup cancels the leader
+                    // virtual modifier state
+                    self.leader_done();
                 }
 
-                self.key_table_state.did_process_key();
-                let handled = match self.perform_key_assignment(&pane, &entry.action) {
-                    Ok(PerformAssignmentResult::Handled) => true,
-                    Err(_) => true,
-                    Ok(_) => false,
-                };
-
-                if handled {
-                    context.invalidate();
-
-                    if leader_active {
-                        // A successful leader key-lookup cancels the leader
-                        // virtual modifier state
-                        self.leader_done();
-                    }
-
-                    return true;
-                }
+                return true;
             }
         }
 
+        false
+    }
+
+    /// Send a key directly to the pane if its ALT modifier is configured to
+    /// bypass composition. Returns true if the key was sent.
+    fn send_bypassing_compose(
+        &mut self,
+        pane: &Arc<dyn Pane>,
+        context: &dyn WindowOps,
+        keycode: &KeyCode,
+        raw_modifiers: Modifiers,
+        leader_active: bool,
+        is_down: bool,
+        key_event: Option<&KeyEvent>,
+    ) -> bool {
         // While the leader modifier is active, only registered
         // keybindings are recognized.
-        let only_key_bindings = match (only_key_bindings, leader_active) {
-            (OnlyKeyBindings::Yes, _) => OnlyKeyBindings::Yes,
-            (_, true) => OnlyKeyBindings::Yes,
-            _ => OnlyKeyBindings::No,
+        let only_key_bindings = if key_event.is_none() || leader_active {
+            OnlyKeyBindings::Yes
+        } else {
+            OnlyKeyBindings::No
         };
 
         if only_key_bindings == OnlyKeyBindings::No {
@@ -428,6 +687,11 @@ impl super::TermWindow {
     }
 
     pub fn raw_key_event_impl(&mut self, key: RawKeyEvent, context: &dyn WindowOps) {
+        let pane = match self.input_pane_or_overlay() {
+            Some(pane) => pane,
+            None => return,
+        };
+
         // The leader key is a kind of modal modifier key.
         // It is allowed to be active for up to the leader timeout duration,
         // after which it auto-deactivates.
@@ -458,11 +722,6 @@ impl super::TermWindow {
             self.schedule_next_status_update();
         }
 
-        let pane = match self.get_active_pane_or_overlay() {
-            Some(pane) => pane,
-            None => return,
-        };
-
         // First, try to match raw physical key
         let phys_key = match &key.key {
             phys @ KeyCode::Physical(_) => Some(phys.clone()),
@@ -477,7 +736,7 @@ impl super::TermWindow {
                 key.modifiers,
                 leader_active,
                 leader_mod,
-                OnlyKeyBindings::Yes,
+                Some(&key),
                 key.key_is_down,
                 None,
             ) {
@@ -498,7 +757,7 @@ impl super::TermWindow {
             key.modifiers,
             leader_active,
             leader_mod,
-            OnlyKeyBindings::Yes,
+            Some(&key),
             key.key_is_down,
             None,
         ) {
@@ -519,7 +778,7 @@ impl super::TermWindow {
             key.modifiers,
             leader_active,
             leader_mod,
-            OnlyKeyBindings::Yes,
+            Some(&key),
             key.key_is_down,
             None,
         ) {
@@ -597,7 +856,7 @@ impl super::TermWindow {
     }
 
     pub fn key_event_impl(&mut self, window_key: KeyEvent, context: &dyn WindowOps) {
-        let pane = match self.get_active_pane_or_overlay() {
+        let pane = match self.input_pane_or_overlay() {
             Some(pane) => pane,
             None => return,
         };
@@ -635,7 +894,7 @@ impl super::TermWindow {
             window_key.modifiers,
             leader_active,
             leader_mod,
-            OnlyKeyBindings::No,
+            window_key.raw.as_ref(),
             window_key.key_is_down,
             Some(&window_key),
         ) {
@@ -867,5 +1126,378 @@ impl super::TermWindow {
             WK::KeyPadPageDown => KC::KeyPadPageDown,
         };
         Key::Code(code)
+    }
+}
+
+#[cfg(test)]
+mod passthrough_tests {
+    use super::*;
+    use window::Handled;
+
+    const F11: u32 = 95;
+
+    fn raw_event(raw_code: u32, key_is_down: bool, is_repeat: bool) -> RawKeyEvent {
+        RawKeyEvent {
+            key: KeyCode::RawCode(raw_code),
+            modifiers: Modifiers::NONE,
+            leds: KeyboardLedStatus::empty(),
+            phys_code: None,
+            raw_code,
+            #[cfg(windows)]
+            scan_code: 0,
+            repeat_count: 1,
+            is_repeat,
+            key_is_down,
+            handled: Handled::new(),
+        }
+    }
+
+    fn press(state: &mut InputPassthrough, code: u32, is_toggle: bool) -> KeyRoute {
+        state.route_key(Some(&raw_event(code, true, false)), true, is_toggle)
+    }
+
+    fn repeat(state: &mut InputPassthrough, code: u32, is_toggle: bool) -> KeyRoute {
+        state.route_key(Some(&raw_event(code, true, true)), true, is_toggle)
+    }
+
+    fn release(state: &mut InputPassthrough, code: u32, is_toggle: bool) -> KeyRoute {
+        state.route_key(Some(&raw_event(code, false, false)), false, is_toggle)
+    }
+
+    /// Switch the mode the way that `process_key` does for a key press
+    fn switch(state: &mut InputPassthrough, code: u32) {
+        let was_active = state.active;
+        state.toggle(1);
+        assert!(state.select_tab(Some(1)));
+        state.key_handled(Some(&raw_event(code, true, false)), was_active, !was_active);
+    }
+
+    fn active_state() -> InputPassthrough {
+        let mut state = InputPassthrough::default();
+        state.toggle(1);
+        assert!(state.select_tab(Some(1)));
+        state
+    }
+
+    #[test]
+    fn toggle_uses_the_normal_bindings_until_the_mode_is_active() {
+        let mut state = InputPassthrough::default();
+        // LEADER and key tables are resolved by the Bindings route
+        assert_eq!(press(&mut state, F11, true), KeyRoute::Bindings);
+        switch(&mut state, F11);
+        assert_eq!(release(&mut state, F11, true), KeyRoute::Consume);
+        assert_eq!(press(&mut state, F11, true), KeyRoute::Toggle);
+    }
+
+    #[test]
+    fn repeats_and_release_of_the_switching_key_are_consumed() {
+        let mut state = InputPassthrough::default();
+        // Whether the key itself is a toggle doesn't matter: it can have
+        // switched the mode through LEADER, a key table or Multiple.
+        for is_toggle in [true, false] {
+            // Once to enter the mode, and once to leave it
+            for _ in 0..2 {
+                press(&mut state, F11, is_toggle);
+                switch(&mut state, F11);
+                assert_eq!(repeat(&mut state, F11, is_toggle), KeyRoute::Consume);
+                // X11 releases the key before each repeat
+                assert_eq!(release(&mut state, F11, is_toggle), KeyRoute::Consume);
+                assert_eq!(repeat(&mut state, F11, is_toggle), KeyRoute::Consume);
+                assert_eq!(release(&mut state, F11, is_toggle), KeyRoute::Consume);
+            }
+        }
+        assert!(!state.active);
+    }
+
+    #[test]
+    fn a_new_press_works_when_the_release_was_lost() {
+        let mut state = InputPassthrough::default();
+        press(&mut state, F11, true);
+        switch(&mut state, F11);
+        assert_eq!(press(&mut state, F11, true), KeyRoute::Toggle);
+        switch(&mut state, F11);
+        assert_eq!(press(&mut state, F11, true), KeyRoute::Bindings);
+        assert_eq!(release(&mut state, F11, true), KeyRoute::Bindings);
+    }
+
+    #[test]
+    fn text_without_a_physical_key_toggles_every_time() {
+        let mut state = InputPassthrough::default();
+        assert_eq!(state.route_key(None, true, true), KeyRoute::Bindings);
+        state.toggle(1);
+        state.select_tab(Some(1));
+        state.key_handled(None, !state.active, state.active);
+        assert_eq!(state.route_key(None, true, true), KeyRoute::Toggle);
+        state.toggle(1);
+        state.select_tab(Some(1));
+        state.key_handled(None, !state.active, state.active);
+        assert_eq!(state.route_key(None, true, false), KeyRoute::Bindings);
+    }
+
+    #[test]
+    fn releasing_modifiers_first_does_not_toggle() {
+        let mut state = active_state();
+        // Ctrl+F11 belongs to the application. Its repeats look like the
+        // F11 toggle once Ctrl is released.
+        assert_eq!(press(&mut state, F11, false), KeyRoute::Passthrough);
+        assert_eq!(repeat(&mut state, F11, true), KeyRoute::Passthrough);
+        assert_eq!(release(&mut state, F11, true), KeyRoute::Passthrough);
+        assert_eq!(press(&mut state, F11, true), KeyRoute::Toggle);
+    }
+
+    #[test]
+    fn consumed_key_does_not_affect_other_keys_or_follow_the_tab() {
+        let mut state = InputPassthrough::default();
+        press(&mut state, F11, true);
+        switch(&mut state, F11);
+        assert_eq!(press(&mut state, 45, false), KeyRoute::Passthrough);
+        assert_eq!(repeat(&mut state, 45, false), KeyRoute::Passthrough);
+        assert!(state.select_tab(Some(2)));
+        assert_eq!(repeat(&mut state, F11, true), KeyRoute::Consume);
+        assert_eq!(release(&mut state, F11, true), KeyRoute::Consume);
+        assert_eq!(press(&mut state, 45, false), KeyRoute::Bindings);
+        assert_eq!(press(&mut state, F11, true), KeyRoute::Bindings);
+    }
+
+    #[test]
+    fn mode_follows_tab_id() {
+        let mut state = InputPassthrough::default();
+        state.toggle(10);
+        assert!(state.select_tab(Some(10)));
+        // Changing the active pane within this tab doesn't change the mode.
+        assert!(!state.select_tab(Some(10)));
+        assert!(state.select_tab(Some(20)));
+        assert!(!state.active);
+        state.toggle(20);
+        assert!(state.select_tab(Some(20)));
+        assert!(!state.select_tab(Some(10)));
+        assert!(state.active);
+    }
+
+    #[test]
+    fn closing_a_tab_and_reloading_clear_the_right_modes() {
+        let mut state = InputPassthrough::default();
+        state.toggle(1);
+        state.toggle(2);
+        state.select_tab(Some(1));
+        state.retain_tabs(|id| id != 1);
+        assert!(state.select_tab(None));
+        assert!(!state.active);
+        assert!(!state.select_tab(Some(3)));
+        assert!(state.select_tab(Some(2)));
+        state.toggle(3);
+        state.reset_tabs();
+        assert!(state.select_tab(Some(2)));
+        assert!(!state.select_tab(Some(3)));
+        assert!(!state.active);
+    }
+
+    /// Drives the real key lookup, routing and key tracking. Only the parts
+    /// that need a window and a pane are replaced: performing the action and
+    /// sending the key to the application.
+    struct Keyboard {
+        input_map: InputMap,
+        tables: KeyTableState,
+        state: InputPassthrough,
+        leader: bool,
+        /// What the application received
+        sent: Vec<&'static str>,
+        /// Lua callbacks that haven't run yet
+        callbacks: usize,
+    }
+
+    impl Keyboard {
+        fn new(bindings: Vec<(KeyCode, Modifiers, KeyAssignment)>) -> Self {
+            Self {
+                input_map: InputMap::with_bindings(bindings),
+                tables: KeyTableState::default(),
+                state: InputPassthrough::default(),
+                leader: false,
+                sent: vec![],
+                callbacks: 0,
+            }
+        }
+
+        fn perform(&mut self, action: &KeyAssignment) {
+            match action {
+                KeyAssignment::ToggleInputPassthrough => {
+                    self.state.toggle(1);
+                    self.state.select_tab(Some(1));
+                    self.tables.clear_stack();
+                }
+                KeyAssignment::Multiple(actions) => actions.iter().for_each(|a| self.perform(a)),
+                KeyAssignment::EmitEvent(_) => self.callbacks += 1,
+                _ => {}
+            }
+        }
+
+        fn run_callbacks(&mut self) {
+            for _ in 0..std::mem::take(&mut self.callbacks) {
+                self.perform(&KeyAssignment::ToggleInputPassthrough);
+            }
+        }
+
+        fn down(&mut self, n: u8, mods: Modifiers, is_repeat: bool) {
+            let key = KeyCode::Function(n);
+            let raw = raw_event(n.into(), true, is_repeat);
+            let is_toggle = self.input_map.is_passthrough_toggle(&key, mods);
+            let was_active = self.state.active;
+            match self.state.route_key(Some(&raw), true, is_toggle) {
+                KeyRoute::Consume => return,
+                KeyRoute::Toggle => {
+                    self.perform(&KeyAssignment::ToggleInputPassthrough);
+                    self.state.key_handled(Some(&raw), true, false);
+                    return;
+                }
+                KeyRoute::Passthrough => {}
+                KeyRoute::Bindings => {
+                    let mods = if std::mem::take(&mut self.leader) {
+                        mods | Modifiers::LEADER
+                    } else {
+                        mods
+                    };
+                    let entry = self
+                        .tables
+                        .lookup_key(&self.input_map, &key, mods, OnlyKeyBindings::No)
+                        .map(|(entry, _)| entry)
+                        .or_else(|| self.input_map.lookup_key(&key, mods, None));
+                    if let Some(entry) = entry {
+                        match self.state.binding_use(Some(&raw), &entry.action) {
+                            BindingUse::Run => {
+                                self.tables.did_process_key();
+                                self.perform(&entry.action);
+                                self.state
+                                    .key_handled(Some(&raw), was_active, self.state.active);
+                                return;
+                            }
+                            BindingUse::Consume => return,
+                            BindingUse::SendToApplication => {}
+                        }
+                    }
+                }
+            }
+            self.sent.push(if is_repeat { "repeat" } else { "press" });
+        }
+
+        fn up(&mut self, n: u8) {
+            let raw = raw_event(n.into(), false, false);
+            if self.state.route_key(Some(&raw), false, false) != KeyRoute::Consume {
+                self.sent.push("release");
+            }
+        }
+    }
+
+    fn toggle_on_f11() -> (KeyCode, Modifiers, KeyAssignment) {
+        (
+            KeyCode::Function(11),
+            Modifiers::NONE,
+            KeyAssignment::ToggleInputPassthrough,
+        )
+    }
+
+    #[test]
+    fn releasing_modifiers_first_does_not_enter_the_mode() {
+        let mut kb = Keyboard::new(vec![toggle_on_f11()]);
+        kb.down(11, Modifiers::CTRL, false);
+        kb.down(11, Modifiers::NONE, true);
+        kb.up(11);
+        assert!(!kb.state.active);
+        assert_eq!(kb.sent, ["press", "repeat", "release"]);
+        kb.down(11, Modifiers::NONE, false);
+        assert!(kb.state.active);
+    }
+
+    #[test]
+    fn repeat_after_leader_or_one_shot_table_does_not_enter_the_mode() {
+        let f11 = KeyCode::Function(11);
+        let mut kb = Keyboard::new(vec![
+            toggle_on_f11(),
+            (f11.clone(), Modifiers::LEADER, KeyAssignment::SpawnWindow),
+        ]);
+        kb.leader = true;
+        kb.down(11, Modifiers::NONE, false);
+        kb.down(11, Modifiers::NONE, true);
+        assert!(!kb.state.active);
+        assert!(kb.sent.is_empty());
+
+        kb.input_map
+            .keys
+            .by_name
+            .entry("t".into())
+            .or_default()
+            .insert(
+                (f11, Modifiers::NONE),
+                KeyTableEntry {
+                    action: KeyAssignment::SpawnWindow,
+                },
+            );
+        kb.tables.activate(KeyTableArgs {
+            name: "t",
+            timeout_milliseconds: None,
+            replace_current: false,
+            one_shot: true,
+            until_unknown: false,
+            prevent_fallback: false,
+        });
+        kb.down(11, Modifiers::NONE, false);
+        assert!(kb.tables.current_table().is_none());
+        kb.down(11, Modifiers::NONE, true);
+        assert!(!kb.state.active);
+        assert!(kb.sent.is_empty());
+    }
+
+    #[test]
+    fn indirect_switches_do_not_leak_the_key() {
+        for action in [
+            KeyAssignment::Multiple(vec![
+                KeyAssignment::Nop,
+                KeyAssignment::ToggleInputPassthrough,
+            ]),
+            // How wezterm.action_callback is represented
+            KeyAssignment::EmitEvent("user-defined-0".into()),
+        ] {
+            let mut kb = Keyboard::new(vec![
+                toggle_on_f11(),
+                (KeyCode::Function(9), Modifiers::NONE, action),
+            ]);
+            kb.down(9, Modifiers::NONE, false);
+            kb.run_callbacks();
+            assert!(kb.state.active);
+            kb.down(9, Modifiers::NONE, true);
+            kb.down(9, Modifiers::NONE, true);
+            kb.up(9);
+            kb.run_callbacks();
+            assert!(kb.state.active);
+            assert!(kb.sent.is_empty());
+            // The next press belongs to the application
+            kb.down(9, Modifiers::NONE, false);
+            kb.up(9);
+            assert_eq!(kb.sent, ["press", "release"]);
+        }
+    }
+
+    #[test]
+    fn other_bindings_keep_repeating() {
+        let mut kb = Keyboard::new(vec![
+            toggle_on_f11(),
+            (
+                KeyCode::Function(9),
+                Modifiers::NONE,
+                KeyAssignment::EmitEvent("other".into()),
+            ),
+        ]);
+        kb.down(9, Modifiers::NONE, false);
+        kb.down(9, Modifiers::NONE, true);
+        kb.down(9, Modifiers::NONE, true);
+        assert_eq!(kb.callbacks, 3);
+    }
+
+    #[test]
+    fn overlay_bindings_are_not_tracked_during_passthrough() {
+        let mut state = active_state();
+        assert_eq!(press(&mut state, 45, false), KeyRoute::Passthrough);
+        // eg: `j` in copy mode
+        state.key_handled(Some(&raw_event(45, true, false)), true, true);
+        assert_eq!(repeat(&mut state, 45, false), KeyRoute::Passthrough);
     }
 }

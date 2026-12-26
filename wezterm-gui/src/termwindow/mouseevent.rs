@@ -3,7 +3,7 @@ use crate::termwindow::{
     GuiWin, MouseCapture, PositionedSplit, ScrollHit, TermWindowNotif, UIItem, UIItemType, TMB,
 };
 use ::window::{
-    CursorIcon, MouseButtons as WMB, MouseEvent, MouseEventKind as WMEK, MousePress,
+    CursorIcon, Modifiers, MouseButtons as WMB, MouseEvent, MouseEventKind as WMEK, MousePress,
     WindowDecorations, WindowOps, WindowState,
 };
 use config::keyassignment::{KeyAssignment, MouseEventTrigger, SpawnTabDomain};
@@ -22,6 +22,23 @@ use termwiz::surface::Line;
 use wezterm_dynamic::ToDynamic;
 use wezterm_term::input::{MouseButton, MouseEventKind as TMEK};
 use wezterm_term::{ClickPosition, LastMouseClick, StableRowIndex};
+
+// Return the modifiers and reporting state for binding lookup only.
+// The terminal always receives the original modifiers.
+fn mouse_binding_modifiers(
+    passthrough: bool,
+    reporting: bool,
+    mods: Modifiers,
+    bypass: Modifiers,
+) -> Option<(Modifiers, bool)> {
+    if passthrough {
+        None
+    } else if reporting && mods.contains(bypass) {
+        Some((mods - bypass, false))
+    } else {
+        Some((mods, reporting))
+    }
+}
 
 impl super::TermWindow {
     fn resolve_ui_item(&self, event: &MouseEvent) -> Option<UIItem> {
@@ -60,7 +77,7 @@ impl super::TermWindow {
 
     pub fn mouse_event_impl(&mut self, event: MouseEvent, context: &dyn WindowOps) {
         log::trace!("{:?}", event);
-        let pane = match self.get_active_pane_or_overlay() {
+        let pane = match self.input_pane_or_overlay() {
             Some(pane) => pane,
             None => return,
         };
@@ -939,20 +956,21 @@ impl super::TermWindow {
         };
 
         if allow_action {
-            if let Some(mut event_trigger_type) = event_trigger_type {
-                self.current_event = Some(event_trigger_type.to_dynamic());
-                let mut modifiers = event.modifiers;
-
-                // Since we use shift to force assessing the mouse bindings, pretend
-                // that shift is not one of the mods when the mouse is grabbed.
-                let mut mouse_reporting = pane.is_mouse_grabbed();
-                if mouse_reporting {
-                    if modifiers.contains(self.config.bypass_mouse_reporting_modifiers) {
-                        modifiers.remove(self.config.bypass_mouse_reporting_modifiers);
-                        mouse_reporting = false;
-                    }
+            let binding = event_trigger_type.and_then(|trigger| {
+                let reporting = pane.is_mouse_grabbed();
+                if reporting && self.input_passthrough.active {
+                    self.scroll_to_bottom(&pane);
                 }
-
+                mouse_binding_modifiers(
+                    self.input_passthrough.active,
+                    reporting,
+                    event.modifiers,
+                    self.config.bypass_mouse_reporting_modifiers,
+                )
+                .map(|mods| (trigger, mods))
+            });
+            if let Some((mut event_trigger_type, (modifiers, mouse_reporting))) = binding {
+                self.current_event = Some(event_trigger_type.to_dynamic());
                 if mouse_reporting {
                     // If they were scrolled back prior to launching an
                     // application that captures the mouse, then mouse based
@@ -1111,4 +1129,27 @@ mod test {
         assert_eq!(streak(7, 7), 2);
         assert_eq!(streak(7, 8), 1);
     }
+}
+
+#[test]
+fn passthrough_skips_mouse_bindings_even_with_shift() {
+    let shift = Modifiers::SHIFT;
+    let ctrl = Modifiers::CTRL;
+    for reporting in [false, true] {
+        for mods in [Modifiers::NONE, shift, ctrl | shift] {
+            assert_eq!(mouse_binding_modifiers(true, reporting, mods, shift), None);
+        }
+    }
+    assert_eq!(
+        mouse_binding_modifiers(false, true, ctrl | shift, shift),
+        Some((ctrl, false))
+    );
+    assert_eq!(
+        mouse_binding_modifiers(false, true, ctrl, shift),
+        Some((ctrl, true))
+    );
+    assert_eq!(
+        mouse_binding_modifiers(false, false, shift, shift),
+        Some((shift, false))
+    );
 }

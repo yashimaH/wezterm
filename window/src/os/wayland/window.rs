@@ -156,10 +156,14 @@ impl KeyRepeatState {
                     let event = match st.event.clone() {
                         WindowKeyEvent::KeyEvent(mut key) => {
                             key.repeat_count = repeat_count;
+                            if let Some(raw) = key.raw.as_mut() {
+                                raw.is_repeat = true;
+                            }
                             WindowEvent::KeyEvent(key)
                         }
                         WindowKeyEvent::RawKeyEvent(mut raw) => {
                             raw.repeat_count = repeat_count;
+                            raw.is_repeat = true;
                             WindowEvent::RawKeyEvent(raw)
                         }
                     };
