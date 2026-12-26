@@ -683,9 +683,9 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
         },
         ToggleInputPassthrough => CommandDef {
             brief: "Toggle input passthrough".into(),
-            doc: "Bypass key and mouse bindings in this window until the toggle key is pressed again.".into(),
+            doc: "Bypass key and mouse bindings in the active tab until the toggle key is pressed again.".into(),
             keys: vec![],
-            args: &[ArgType::ActiveWindow],
+            args: &[ArgType::ActiveTab],
             menubar: &[],
             icon: None,
         },

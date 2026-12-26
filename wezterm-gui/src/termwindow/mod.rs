@@ -1293,6 +1293,9 @@ impl TermWindow {
                     self.mux_pane_output_event(pane_id);
                 }
                 MuxNotification::WindowInvalidated(_) => {
+                    let mux = Mux::get();
+                    self.input_passthrough
+                        .retain_tabs(|id| mux.get_tab(id).is_some());
                     window.invalidate();
                     self.update_title_post_status();
                 }
@@ -1800,7 +1803,10 @@ impl TermWindow {
         self.invalidate_modal();
         self.input_map = InputMap::new(&config);
         if reloaded || !self.input_map.can_toggle_input_passthrough() {
-            self.set_input_passthrough(false);
+            self.input_passthrough.reset_tabs();
+            if self.input_passthrough.active {
+                self.update_title_post_status();
+            }
         }
         self.leader_is_down = None;
         self.render_state.as_mut().map(|rs| rs.config_changed());
@@ -1974,6 +1980,7 @@ impl TermWindow {
             Some(window) => window,
             _ => return,
         };
+        self.sync_input_passthrough(window.get_active_tab().map(|tab| tab.tab_id()));
         let tabs = self.get_tab_information();
         let panes = self.get_pane_information();
         let active_tab = tabs.iter().find(|t| t.is_active).cloned();
@@ -2694,10 +2701,10 @@ impl TermWindow {
             }
             ToggleInputPassthrough => {
                 ensure!(
-                    self.input_passthrough.active || self.input_map.can_toggle_input_passthrough(),
+                    self.input_map.can_toggle_input_passthrough() || self.input_passthrough_active(),
                     "Bind ToggleInputPassthrough directly in config.keys without LEADER so you can exit"
                 );
-                self.set_input_passthrough(!self.input_passthrough.active);
+                self.toggle_input_passthrough();
             }
             ToggleAlwaysOnTop => {
                 let window = self.window.clone().unwrap();
@@ -3416,12 +3423,19 @@ impl TermWindow {
     /// an active overlay (such as search or copy mode) then that will
     /// be returned.
     pub fn get_active_pane_or_overlay(&self) -> Option<Arc<dyn Pane>> {
-        let mux = Mux::get();
-        let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
-            Some(tab) => tab,
-            None => return None,
-        };
+        let tab = Mux::get().get_active_tab_for_window(self.mux_window_id)?;
+        self.pane_or_overlay_for_tab(&tab)
+    }
 
+    // An input event can arrive before the mux invalidation notification.
+    // Resolve the mode and input target from the same tab before checking LEADER.
+    fn input_pane_or_overlay(&mut self) -> Option<Arc<dyn Pane>> {
+        let tab = Mux::get().get_active_tab_for_window(self.mux_window_id)?;
+        self.sync_input_passthrough(Some(tab.tab_id()));
+        self.pane_or_overlay_for_tab(&tab)
+    }
+
+    fn pane_or_overlay_for_tab(&self, tab: &Tab) -> Option<Arc<dyn Pane>> {
         let tab_id = tab.tab_id();
 
         if let Some(tab_overlay) = self
