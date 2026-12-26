@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{anyhow, ensure};
 use libc;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
@@ -41,6 +41,37 @@ struct StateFromXcbStateNotify {
 pub struct KeyboardWithFallback {
     selected: Keyboard,
     fallback: Keyboard,
+    xcb_repeat: XcbRepeatDetector,
+}
+
+/// While a key is held, X11 reports each auto-repeat as a release followed
+/// by a press. Both normally carry the same time, but that isn't guaranteed,
+/// so allow for a gap that is too short for a person to press the key again.
+/// XkbSetDetectableAutoRepeat would avoid the guess, but it affects every
+/// window on the connection and hides the releases applications see today.
+#[derive(Default)]
+struct XcbRepeatDetector {
+    /// Keycode and server time of the release, if it was the last key event
+    last_release: Cell<Option<(xcb::x::Keycode, xcb::x::Timestamp)>>,
+}
+
+impl XcbRepeatDetector {
+    fn released(&self, keycode: xcb::x::Keycode, time: xcb::x::Timestamp) {
+        self.last_release.set(Some((keycode, time)));
+    }
+
+    /// Returns true if the key press is an auto-repeat
+    fn pressed(&self, keycode: xcb::x::Keycode, time: xcb::x::Timestamp) -> bool {
+        const MAX_GAP_MS: u32 = 20;
+        // Take the release, because a press of another key in between means
+        // that this isn't the release/press pair of a repeat.
+        self.last_release
+            .take()
+            .is_some_and(|(released, released_at)| {
+                // The server time is a u32 in milliseconds that wraps around
+                released == keycode && time.wrapping_sub(released_at) < MAX_GAP_MS
+            })
+    }
 }
 
 struct Compose {
@@ -172,6 +203,7 @@ impl KeyboardWithFallback {
         Ok(Self {
             selected,
             fallback: Keyboard::new_default()?,
+            xcb_repeat: XcbRepeatDetector::default(),
         })
     }
 
@@ -192,6 +224,8 @@ impl KeyboardWithFallback {
             xkb::Keycode::new(code + 8),
             raw_modifiers,
             pressed,
+            // KeyRepeatState marks the repeats that it generates
+            false,
             events,
             want_repeat,
         )
@@ -222,7 +256,8 @@ impl KeyboardWithFallback {
         events: &mut WindowEventSender,
     ) {
         let xcode = xkb::Keycode::from(xcb_ev.detail());
-        self.process_xcb_key_event_impl(xcode, xcb_ev.state(), true, events);
+        let is_repeat = self.xcb_repeat.pressed(xcb_ev.detail(), xcb_ev.time());
+        self.process_xcb_key_event_impl(xcode, xcb_ev.state(), true, is_repeat, events);
     }
 
     pub fn process_key_release_event(
@@ -231,7 +266,8 @@ impl KeyboardWithFallback {
         events: &mut WindowEventSender,
     ) {
         let xcode = xkb::Keycode::from(xcb_ev.detail());
-        self.process_xcb_key_event_impl(xcode, xcb_ev.state(), false, events);
+        self.xcb_repeat.released(xcb_ev.detail(), xcb_ev.time());
+        self.process_xcb_key_event_impl(xcode, xcb_ev.state(), false, false, events);
     }
 
     // for X11 we always pass down raw_modifiers from the incoming
@@ -250,6 +286,7 @@ impl KeyboardWithFallback {
         xcode: xkb::Keycode,
         state: KeyButMask,
         pressed: bool,
+        is_repeat: bool,
         events: &mut WindowEventSender,
     ) -> Option<WindowKeyEvent> {
         // extract current modifiers
@@ -261,7 +298,8 @@ impl KeyboardWithFallback {
         self.merge_current_xcb_modifiers(raw_mod_mask);
 
         // now do the regular processing
-        let result = self.process_key_event_impl(xcode, event_modifiers, pressed, events, false);
+        let result =
+            self.process_key_event_impl(xcode, event_modifiers, pressed, is_repeat, events, false);
 
         // and restore the prior modifier state
         self.reapply_last_xcb_state();
@@ -274,6 +312,7 @@ impl KeyboardWithFallback {
         xcode: xkb::Keycode,
         raw_modifiers: Modifiers,
         pressed: bool,
+        is_repeat: bool,
         events: &mut WindowEventSender,
         want_repeat: bool,
     ) -> Option<WindowKeyEvent> {
@@ -295,6 +334,7 @@ impl KeyboardWithFallback {
             modifiers: raw_modifiers,
             leds,
             repeat_count: 1,
+            is_repeat,
             key_is_down: pressed,
             handled: handled.clone(),
         };
@@ -958,4 +998,33 @@ fn build_physkeycode_map(keymap: &xkb::Keymap) -> HashMap<xkb::Keycode, PhysKeyC
     }
 
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_repeat_is_a_release_and_press_of_the_same_key() {
+        let keys = XcbRepeatDetector::default();
+        assert!(!keys.pressed(95, 1000));
+        for (released_at, pressed, pressed_at, is_repeat) in [
+            (1000, 95, 1000, true),
+            (1000, 95, 1001, true),
+            (1000, 95, 1020, false),
+            (1000, 96, 1000, false),
+            (u32::MAX, 95, 0, true),
+        ] {
+            keys.released(95, released_at);
+            assert_eq!(keys.pressed(pressed, pressed_at), is_repeat);
+        }
+    }
+
+    #[test]
+    fn press_of_another_key_ends_the_repeat() {
+        let keys = XcbRepeatDetector::default();
+        keys.released(95, 1000);
+        assert!(!keys.pressed(37, 1005));
+        assert!(!keys.pressed(95, 1010));
+    }
 }

@@ -2651,6 +2651,8 @@ unsafe fn key(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> Option<L
         leds,
         modifiers,
         repeat_count: 1,
+        // The previous key state is always set for a key up
+        is_repeat: was_down && !releasing,
         key_is_down: !releasing,
         handled: handled_raw.clone(),
     };
