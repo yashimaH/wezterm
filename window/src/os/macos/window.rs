@@ -436,6 +436,15 @@ fn set_window_position(window: *mut Object, coords: ScreenPoint) {
 }
 
 impl Window {
+    pub fn set_input_passthrough(&self, active: bool) {
+        Connection::with_window_inner(self.id, move |inner| {
+            if let Some(view) = WindowView::get_this(unsafe { &**inner.view }) {
+                view.inner.borrow_mut().input_passthrough = active;
+            }
+            Ok(())
+        });
+    }
+
     pub async fn new_window<F>(
         _class_name: &str,
         name: &str,
@@ -499,6 +508,7 @@ impl Window {
                 tracking_rect_tag: 0,
                 scroll: ScrollAccumulator::default(),
                 key_is_down: None,
+                input_passthrough: false,
                 dead_pending: None,
                 fullscreen: None,
                 config: config.clone(),
@@ -1607,6 +1617,7 @@ struct Inner {
     /// We use this to avoid double-emitting events when
     /// procesing key-up events.
     key_is_down: Option<bool>,
+    input_passthrough: bool,
 
     /// First in a dead-key sequence
     dead_pending: Option<DeadKeyState>,
@@ -2886,7 +2897,12 @@ impl WindowView {
             modifiers,
         );
 
-        if (chars == "." && modifiers == Modifiers::SUPER)
+        // Route key equivalents through the terminal before AppKit can
+        // run a WezTerm menu shortcut. Menu clicks still work normally.
+        let passthrough =
+            Self::get_this(this).is_some_and(|view| view.inner.borrow().input_passthrough);
+        if passthrough
+            || (chars == "." && modifiers == Modifiers::SUPER)
             || (chars == "\u{1b}" && modifiers == Modifiers::CTRL)
             || (chars == "\t" && modifiers == Modifiers::CTRL)
             || (chars == "\x19"/* Shift-Tab: See issue #1902 */)

@@ -187,7 +187,79 @@ enum OnlyKeyBindings {
     No,
 }
 
+#[derive(Default)]
+pub(super) struct InputPassthrough {
+    pub(super) active: bool,
+    // A key can be released with different modifiers or in a different
+    // phase (X11 and Wayland only dispatch raw events on key down).
+    pub(super) held: Vec<KeyCode>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum KeyRoute {
+    Bindings,
+    Passthrough,
+    Toggle,
+    Consume,
+}
+
+impl InputPassthrough {
+    fn route_key(
+        &mut self,
+        key: &KeyCode,
+        raw_code: Option<u32>,
+        is_down: bool,
+        is_toggle: bool,
+    ) -> KeyRoute {
+        let identity = || {
+            raw_code
+                .map(KeyCode::RawCode)
+                .unwrap_or_else(|| key.clone())
+        };
+        if !self.held.is_empty() {
+            let id = identity();
+            if let Some(idx) = self.held.iter().position(|k| *k == id) {
+                if !is_down {
+                    self.held.swap_remove(idx);
+                }
+                return KeyRoute::Consume;
+            }
+        }
+        if is_down && is_toggle {
+            self.held.push(identity());
+            return KeyRoute::Toggle;
+        }
+        if self.active {
+            KeyRoute::Passthrough
+        } else {
+            KeyRoute::Bindings
+        }
+    }
+}
+
 impl super::TermWindow {
+    pub fn input_passthrough_active(&self) -> bool {
+        self.input_passthrough.active
+    }
+
+    pub(super) fn set_input_passthrough(&mut self, active: bool) {
+        if self.input_passthrough.active == active {
+            return;
+        }
+        self.input_passthrough.active = active;
+        #[cfg(target_os = "macos")]
+        if let Some(window) = &self.window {
+            window.set_input_passthrough(active);
+        }
+        self.leader_is_down = None;
+        self.key_table_state.clear_stack();
+        self.last_mouse_click = None;
+        self.update_title();
+        if let Some(window) = &self.window {
+            window.invalidate();
+        }
+    }
+
     fn encode_win32_input(&self, pane: &Arc<dyn Pane>, key: &KeyEvent) -> Option<String> {
         if !self.config.allow_win32_input_mode
             || pane.get_keyboard_encoding() != KeyboardEncoding::Win32
@@ -214,6 +286,7 @@ impl super::TermWindow {
         keycode: &KeyCode,
         mods: Modifiers,
         only_key_bindings: OnlyKeyBindings,
+        use_window_bindings: bool,
     ) -> Option<(KeyTableEntry, Option<String>)> {
         if let Some(overlay) = self.pane_state(pane.pane_id()).overlay.as_mut() {
             if let Some((entry, table_name)) = overlay.key_table_state.lookup_key(
@@ -224,6 +297,11 @@ impl super::TermWindow {
             ) {
                 return Some((entry, table_name.map(|s| s.to_string())));
             }
+        }
+        // Local controls on a WezTerm overlay (such as copy mode) still
+        // work. The terminal below it never receives those keystrokes.
+        if !use_window_bindings {
+            return None;
         }
         if let Some((entry, table_name)) =
             self.key_table_state
@@ -244,11 +322,34 @@ impl super::TermWindow {
         raw_modifiers: Modifiers,
         leader_active: bool,
         leader_mod: Modifiers,
-        only_key_bindings: OnlyKeyBindings,
+        raw_code: Option<u32>,
         is_down: bool,
         key_event: Option<&KeyEvent>,
     ) -> bool {
-        if is_down && !leader_active {
+        // Check all physical, raw and mapped forms before LEADER or key
+        // tables. Never consume an ordinary raw event: it still needs IME
+        // processing and the normal terminal keyboard encoding below.
+        let use_bindings = match self.input_passthrough.route_key(
+            keycode,
+            raw_code,
+            is_down,
+            self.input_map.is_passthrough_toggle(keycode, raw_modifiers),
+        ) {
+            KeyRoute::Toggle => {
+                self.set_input_passthrough(!self.input_passthrough.active);
+                return true;
+            }
+            KeyRoute::Consume => return true,
+            KeyRoute::Bindings => true,
+            KeyRoute::Passthrough => false,
+        };
+
+        let only_key_bindings = if key_event.is_some() {
+            OnlyKeyBindings::No
+        } else {
+            OnlyKeyBindings::Yes
+        };
+        if is_down && !leader_active && use_bindings {
             // Check to see if this key-press is the leader activating
             if let Some(duration) = self.input_map.is_leader(&keycode, raw_modifiers) {
                 // Yes; record its expiration
@@ -290,6 +391,7 @@ impl super::TermWindow {
                 &keycode,
                 raw_modifiers | leader_mod,
                 only_key_bindings,
+                use_bindings,
             ) {
                 if self.config.debug_key_events {
                     log::info!(
@@ -477,7 +579,7 @@ impl super::TermWindow {
                 key.modifiers,
                 leader_active,
                 leader_mod,
-                OnlyKeyBindings::Yes,
+                Some(key.raw_code),
                 key.key_is_down,
                 None,
             ) {
@@ -498,7 +600,7 @@ impl super::TermWindow {
             key.modifiers,
             leader_active,
             leader_mod,
-            OnlyKeyBindings::Yes,
+            Some(key.raw_code),
             key.key_is_down,
             None,
         ) {
@@ -519,7 +621,7 @@ impl super::TermWindow {
             key.modifiers,
             leader_active,
             leader_mod,
-            OnlyKeyBindings::Yes,
+            Some(key.raw_code),
             key.key_is_down,
             None,
         ) {
@@ -635,7 +737,7 @@ impl super::TermWindow {
             window_key.modifiers,
             leader_active,
             leader_mod,
-            OnlyKeyBindings::No,
+            window_key.raw.as_ref().map(|raw| raw.raw_code),
             window_key.key_is_down,
             Some(&window_key),
         ) {
@@ -867,5 +969,67 @@ impl super::TermWindow {
             WK::KeyPadPageDown => KC::KeyPadPageDown,
         };
         Key::Code(code)
+    }
+}
+
+#[cfg(test)]
+mod passthrough_tests {
+    use super::*;
+
+    #[test]
+    fn toggle_consumes_repeats_and_release_across_input_phases() {
+        let mut state = InputPassthrough::default();
+        let f11 = KeyCode::Function(11);
+        let raw = Some(95);
+        assert_eq!(state.route_key(&f11, raw, true, true), KeyRoute::Toggle);
+        state.active = true;
+        // A repeated physical press is seen before the mapped F11. It
+        // must also be consumed if the original modifiers were released.
+        let physical = KeyCode::Physical(window::PhysKeyCode::F11);
+        assert_eq!(
+            state.route_key(&physical, raw, true, false),
+            KeyRoute::Consume
+        );
+        assert_eq!(state.route_key(&f11, raw, false, false), KeyRoute::Consume);
+        assert_eq!(state.route_key(&f11, raw, true, true), KeyRoute::Toggle);
+        state.active = false;
+        assert_eq!(state.route_key(&f11, raw, false, true), KeyRoute::Consume);
+    }
+
+    #[test]
+    fn passthrough_is_window_local_and_preserves_non_toggle_input() {
+        let mut a = InputPassthrough::default();
+        let mut b = InputPassthrough::default();
+        a.active = true;
+        for key in [
+            KeyCode::Char('a'),
+            KeyCode::RawCode(45),
+            KeyCode::Composed("日本語".into()),
+        ] {
+            for down in [true, false] {
+                assert_eq!(a.route_key(&key, None, down, false), KeyRoute::Passthrough);
+                assert_eq!(b.route_key(&key, None, down, false), KeyRoute::Bindings);
+            }
+        }
+        a.active = false;
+        assert_eq!(
+            a.route_key(&KeyCode::Char('a'), None, true, false),
+            KeyRoute::Bindings
+        );
+    }
+
+    #[test]
+    fn concurrent_toggle_keys_and_events_without_raw_codes() {
+        let mut state = InputPassthrough::default();
+        let f11 = KeyCode::Function(11);
+        let f12 = KeyCode::Function(12);
+        for k in [&f11, &f12] {
+            assert_eq!(state.route_key(k, None, true, true), KeyRoute::Toggle);
+        }
+        for k in [&f11, &f12] {
+            assert_eq!(state.route_key(k, None, true, true), KeyRoute::Consume);
+            assert_eq!(state.route_key(k, None, false, true), KeyRoute::Consume);
+        }
+        assert!(state.held.is_empty());
     }
 }

@@ -228,6 +228,20 @@ impl UserData for GuiWin {
 
             Ok(result)
         });
+        methods.add_async_method("input_passthrough_active", |_, this, _: ()| async move {
+            let (tx, rx) = smol::channel::bounded(1);
+            this.window
+                .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+                    tx.try_send(term_window.input_passthrough_active()).ok();
+                })));
+            let result = rx
+                .recv()
+                .await
+                .map_err(|e| anyhow::anyhow!("{:#}", e))
+                .map_err(luaerr)?;
+
+            Ok(result)
+        });
         methods.add_async_method("composition_status", |_, this, _: ()| async move {
             let (tx, rx) = smol::channel::bounded(1);
             this.window
