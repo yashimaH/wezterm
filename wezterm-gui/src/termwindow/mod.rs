@@ -387,6 +387,7 @@ pub struct TermWindow {
     pub render_metrics: RenderMetrics,
     render_state: Option<RenderState>,
     input_map: InputMap,
+    input_passthrough: keyevent::InputPassthrough,
     /// If is_some, the LEADER modifier is active until the specified instant.
     leader_is_down: Option<std::time::Instant>,
     dead_key_status: DeadKeyStatus,
@@ -533,6 +534,7 @@ impl TermWindow {
         self.load_os_parameters();
 
         if self.focused.is_none() {
+            self.input_passthrough.held.clear();
             self.last_mouse_click = None;
             self.current_mouse_buttons.clear();
             self.current_mouse_capture = None;
@@ -711,6 +713,7 @@ impl TermWindow {
             terminal_size,
             render_state,
             input_map: InputMap::new(&config),
+            input_passthrough: Default::default(),
             leader_is_down: None,
             dead_key_status: DeadKeyStatus::None,
             show_tab_bar,
@@ -1742,6 +1745,9 @@ impl TermWindow {
                 configuration()
             }
         };
+        // A tab bar resize also calls this method. Only reset the mode
+        // on a real reload or when overrides remove the escape binding.
+        let reloaded = self.config.generation() != config.generation();
         self.config = config.clone();
         self.palette.take();
 
@@ -1793,6 +1799,9 @@ impl TermWindow {
         self.invalidate_fancy_tab_bar();
         self.invalidate_modal();
         self.input_map = InputMap::new(&config);
+        if reloaded || !self.input_map.can_toggle_input_passthrough() {
+            self.set_input_passthrough(false);
+        }
         self.leader_is_down = None;
         self.render_state.as_mut().map(|rs| rs.config_changed());
         let dimensions = self.dimensions;
@@ -2073,7 +2082,11 @@ impl TermWindow {
         };
 
         if let Some(window) = self.window.as_ref() {
-            window.set_title(&title);
+            if self.input_passthrough.active {
+                window.set_title(&format!("[PASSTHROUGH] {title}"));
+            } else {
+                window.set_title(&title);
+            }
 
             let show_tab_bar = if tabs_count == 1 {
                 self.config.enable_tab_bar && !self.config.hide_tab_bar_if_only_one_tab
@@ -2678,6 +2691,13 @@ impl TermWindow {
             }
             ToggleFullScreen => {
                 self.window.as_ref().unwrap().toggle_fullscreen();
+            }
+            ToggleInputPassthrough => {
+                ensure!(
+                    self.input_passthrough.active || self.input_map.can_toggle_input_passthrough(),
+                    "Bind ToggleInputPassthrough directly in config.keys without LEADER so you can exit"
+                );
+                self.set_input_passthrough(!self.input_passthrough.active);
             }
             ToggleAlwaysOnTop => {
                 let window = self.window.clone().unwrap();

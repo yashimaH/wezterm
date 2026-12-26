@@ -14,6 +14,7 @@ pub struct InputMap {
     pub keys: KeyTables,
     pub mouse: HashMap<(MouseEventTrigger, MouseEventTriggerMods), KeyAssignment>,
     leader: Option<(KeyCode, Modifiers, Duration)>,
+    passthrough_keys: Vec<(KeyCode, Modifiers)>,
 }
 
 impl InputMap {
@@ -382,11 +383,37 @@ impl InputMap {
             .entry("search_mode".to_string())
             .or_insert_with(crate::overlay::copy::search_key_table);
 
+        let passthrough_keys = Self::passthrough_keys(&keys);
         Self {
             keys,
             leader,
             mouse,
+            passthrough_keys,
         }
+    }
+
+    // Only direct bindings in the default table can be used to get back
+    // out. Named tables and the virtual LEADER modifier are suspended.
+    fn passthrough_keys(keys: &KeyTables) -> Vec<(KeyCode, Modifiers)> {
+        keys.default
+            .iter()
+            .filter(|((_, mods), entry)| {
+                !mods.contains(Modifiers::LEADER)
+                    && entry.action == KeyAssignment::ToggleInputPassthrough
+            })
+            .map(|(binding, _)| binding.clone())
+            .collect()
+    }
+
+    pub fn can_toggle_input_passthrough(&self) -> bool {
+        !self.passthrough_keys.is_empty()
+    }
+
+    pub fn is_passthrough_toggle(&self, key: &KeyCode, mods: Modifiers) -> bool {
+        self.can_toggle_input_passthrough()
+            && self
+                .passthrough_keys
+                .contains(&key.normalize_shift(mods.remove_positional_mods()))
     }
 
     /// Given an action, return the corresponding set of application-wide key assignments that are
@@ -807,5 +834,41 @@ fn show_key_table_as_lua(table: &config::keyassignment::KeyTable, indent: usize)
     for ((key, mods), entry) in ordered {
         let action = &entry.action;
         println!("{pad}{},", lua_key(key, *mods, action));
+    }
+}
+
+#[cfg(test)]
+mod passthrough_tests {
+    use super::*;
+
+    #[test]
+    fn only_direct_non_leader_toggles_can_exit() {
+        let mut map = InputMap::default_input_map();
+        assert!(!map.can_toggle_input_passthrough());
+        let toggle = KeyTableEntry {
+            action: KeyAssignment::ToggleInputPassthrough,
+        };
+        let f11 = KeyCode::Function(11);
+        map.keys
+            .by_name
+            .entry("test".into())
+            .or_default()
+            .insert((f11.clone(), Modifiers::NONE), toggle.clone());
+        map.keys
+            .default
+            .insert((f11.clone(), Modifiers::LEADER), toggle.clone());
+        assert!(InputMap::passthrough_keys(&map.keys).is_empty());
+
+        map.keys
+            .default
+            .insert((f11.clone(), Modifiers::NONE), toggle.clone());
+        map.keys
+            .default
+            .insert((KeyCode::Char('P'), Modifiers::CTRL), toggle);
+        map.passthrough_keys = InputMap::passthrough_keys(&map.keys);
+        assert!(map.is_passthrough_toggle(&f11, Modifiers::NONE));
+        assert!(!map.is_passthrough_toggle(&f11, Modifiers::SHIFT));
+        assert!(map.is_passthrough_toggle(&KeyCode::Char('p'), Modifiers::CTRL | Modifiers::SHIFT));
+        assert!(!map.is_passthrough_toggle(&KeyCode::Char('c'), Modifiers::CTRL | Modifiers::SHIFT));
     }
 }

@@ -32,6 +32,24 @@ use wezterm_input_types::{
 use xcb::x::{Atom, PropMode};
 use xcb::{Event, Xid};
 
+// By default X11 synthesizes a release/press pair on every repeat.
+// Opt this connection into real key releases when a toggle is configured,
+// so a single long press can't continually switch modes.
+fn enable_detectable_repeat(conn: &XConnection, config: &ConfigHandle) {
+    if config.keys.iter().any(|binding| {
+        binding.action == config::keyassignment::KeyAssignment::ToggleInputPassthrough
+    }) {
+        // The Xlib display belongs to this live XCB connection.
+        unsafe {
+            x11::xlib::XkbSetDetectableAutoRepeat(
+                conn.conn().get_raw_dpy(),
+                1,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 struct CopyAndPaste {
     clipboard_owned: Option<String>,
@@ -1401,6 +1419,7 @@ impl XWindow {
             height,
         } = conn.resolve_geometry(geometry);
 
+        enable_detectable_repeat(&conn, &config);
         let mut events = WindowEventSender::new(event_handler);
 
         let window_id;
@@ -1713,6 +1732,7 @@ impl XWindowInner {
     }
 
     fn config_did_change(&mut self, config: &ConfigHandle) {
+        enable_detectable_repeat(&self.conn(), config);
         let dpi_changed =
             self.config.dpi != config.dpi || self.config.dpi_by_screen != config.dpi_by_screen;
         self.config = config.clone();
