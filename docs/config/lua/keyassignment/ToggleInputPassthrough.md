@@ -1,6 +1,6 @@
 # `ToggleInputPassthrough`
 
-Toggles input passthrough for the current GUI window. Press the key once to
+Toggles input passthrough for the active tab. Press the key once to
 send input to the application in the pane and again to restore WezTerm's
 bindings. There is no default shortcut.
 
@@ -21,9 +21,12 @@ direct binding of this action in `config.keys` without `LEADER` can switch the
 mode off. At least one such binding is required to enter the mode. A binding in
 a named key table or an action inside `Multiple` cannot serve as the exit key.
 
-* The window title starts with `[PASSTHROUGH]` while the mode is active. It
-  applies across tabs and panes in that window. Changing focus preserves the
-  mode. Reloading the configuration turns it off.
+* Each tab starts with passthrough off. All panes in a tab share its mode.
+  Switching tabs or reordering them preserves each tab's setting. Reloading
+  the configuration turns passthrough off for all tabs.
+* The window title starts with `[PASSTHROUGH]` when the active tab has
+  passthrough enabled. Click another tab to use its bindings without turning
+  off passthrough in the first tab.
 * Switching modes cancels a pending leader and clears the window's active key
   tables. During passthrough, the toggle keys are reserved. Other keys use the
   normal terminal encoding, including the keyboard protocol the application

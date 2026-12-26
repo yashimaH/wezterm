@@ -5,7 +5,10 @@ use ::window::{
 use anyhow::Context;
 use config::keyassignment::{KeyAssignment, KeyTableEntry};
 use mux::pane::{Pane, PerformAssignmentResult};
+use mux::tab::TabId;
+use mux::Mux;
 use smol::Timer;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use termwiz::input::KeyboardEncoding;
@@ -189,6 +192,9 @@ enum OnlyKeyBindings {
 
 #[derive(Default)]
 pub(super) struct InputPassthrough {
+    // A tab keeps its mode across pane changes and reordering. Only the
+    // effective mode and physical key presses belong to the GUI window.
+    enabled_tabs: HashSet<TabId>,
     pub(super) active: bool,
     // A key can be released with different modifiers or in a different
     // phase (X11 and Wayland only dispatch raw events on key down).
@@ -204,6 +210,27 @@ enum KeyRoute {
 }
 
 impl InputPassthrough {
+    fn toggle(&mut self, tab_id: TabId) {
+        if !self.enabled_tabs.remove(&tab_id) {
+            self.enabled_tabs.insert(tab_id);
+        }
+    }
+
+    fn select_tab(&mut self, tab_id: Option<TabId>) -> bool {
+        let active = tab_id.is_some_and(|id| self.enabled_tabs.contains(&id));
+        let changed = self.active != active;
+        self.active = active;
+        changed
+    }
+
+    pub(super) fn reset_tabs(&mut self) {
+        self.enabled_tabs.clear();
+    }
+
+    pub(super) fn retain_tabs(&mut self, mut live: impl FnMut(TabId) -> bool) {
+        self.enabled_tabs.retain(|&id| live(id));
+    }
+
     fn route_key(
         &mut self,
         key: &KeyCode,
@@ -239,22 +266,32 @@ impl InputPassthrough {
 
 impl super::TermWindow {
     pub fn input_passthrough_active(&self) -> bool {
-        self.input_passthrough.active
+        Mux::get()
+            .get_active_tab_for_window(self.mux_window_id)
+            .is_some_and(|tab| self.input_passthrough.enabled_tabs.contains(&tab.tab_id()))
     }
 
-    pub(super) fn set_input_passthrough(&mut self, active: bool) {
-        if self.input_passthrough.active == active {
+    pub(super) fn toggle_input_passthrough(&mut self) {
+        if let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) {
+            self.input_passthrough.toggle(tab.tab_id());
+            self.update_title_post_status();
+        }
+    }
+
+    // Tab changes can also come from the mux, without an ActivateTab action.
+    // Keep held keys until key-up, even if the receiving tab has changed.
+    pub(super) fn sync_input_passthrough(&mut self, tab_id: Option<TabId>) {
+        if !self.input_passthrough.select_tab(tab_id) {
             return;
         }
-        self.input_passthrough.active = active;
         #[cfg(target_os = "macos")]
         if let Some(window) = &self.window {
-            window.set_input_passthrough(active);
+            window.set_input_passthrough(self.input_passthrough.active);
         }
         self.leader_is_down = None;
         self.key_table_state.clear_stack();
         self.last_mouse_click = None;
-        self.update_title();
+        self.schedule_status_update();
         if let Some(window) = &self.window {
             window.invalidate();
         }
@@ -336,7 +373,7 @@ impl super::TermWindow {
             self.input_map.is_passthrough_toggle(keycode, raw_modifiers),
         ) {
             KeyRoute::Toggle => {
-                self.set_input_passthrough(!self.input_passthrough.active);
+                self.toggle_input_passthrough();
                 return true;
             }
             KeyRoute::Consume => return true,
@@ -530,6 +567,11 @@ impl super::TermWindow {
     }
 
     pub fn raw_key_event_impl(&mut self, key: RawKeyEvent, context: &dyn WindowOps) {
+        let pane = match self.input_pane_or_overlay() {
+            Some(pane) => pane,
+            None => return,
+        };
+
         // The leader key is a kind of modal modifier key.
         // It is allowed to be active for up to the leader timeout duration,
         // after which it auto-deactivates.
@@ -559,11 +601,6 @@ impl super::TermWindow {
             self.current_modifier_and_leds = modifier_and_leds;
             self.schedule_next_status_update();
         }
-
-        let pane = match self.get_active_pane_or_overlay() {
-            Some(pane) => pane,
-            None => return,
-        };
 
         // First, try to match raw physical key
         let phys_key = match &key.key {
@@ -699,7 +736,7 @@ impl super::TermWindow {
     }
 
     pub fn key_event_impl(&mut self, window_key: KeyEvent, context: &dyn WindowOps) {
-        let pane = match self.get_active_pane_or_overlay() {
+        let pane = match self.input_pane_or_overlay() {
             Some(pane) => pane,
             None => return,
         };
@@ -982,7 +1019,8 @@ mod passthrough_tests {
         let f11 = KeyCode::Function(11);
         let raw = Some(95);
         assert_eq!(state.route_key(&f11, raw, true, true), KeyRoute::Toggle);
-        state.active = true;
+        state.toggle(1);
+        assert!(state.select_tab(Some(1)));
         // A repeated physical press is seen before the mapped F11. It
         // must also be consumed if the original modifiers were released.
         let physical = KeyCode::Physical(window::PhysKeyCode::F11);
@@ -992,30 +1030,84 @@ mod passthrough_tests {
         );
         assert_eq!(state.route_key(&f11, raw, false, false), KeyRoute::Consume);
         assert_eq!(state.route_key(&f11, raw, true, true), KeyRoute::Toggle);
-        state.active = false;
+        state.toggle(1);
+        assert!(state.select_tab(Some(1)));
         assert_eq!(state.route_key(&f11, raw, false, true), KeyRoute::Consume);
     }
 
     #[test]
-    fn passthrough_is_window_local_and_preserves_non_toggle_input() {
-        let mut a = InputPassthrough::default();
-        let mut b = InputPassthrough::default();
-        a.active = true;
+    fn passthrough_follows_tab_id_and_preserves_non_toggle_input() {
+        let mut state = InputPassthrough::default();
+        state.toggle(10);
+        assert!(state.select_tab(Some(10)));
+        // Changing the active pane within this tab doesn't change the mode.
+        assert!(!state.select_tab(Some(10)));
         for key in [
             KeyCode::Char('a'),
             KeyCode::RawCode(45),
             KeyCode::Composed("日本語".into()),
         ] {
             for down in [true, false] {
-                assert_eq!(a.route_key(&key, None, down, false), KeyRoute::Passthrough);
-                assert_eq!(b.route_key(&key, None, down, false), KeyRoute::Bindings);
+                assert_eq!(
+                    state.route_key(&key, None, down, false),
+                    KeyRoute::Passthrough
+                );
+                assert!(state.select_tab(Some(20)));
+                assert_eq!(state.route_key(&key, None, down, false), KeyRoute::Bindings);
+                assert!(state.select_tab(Some(10)));
             }
         }
-        a.active = false;
+        state.toggle(20);
+        assert!(!state.select_tab(Some(20)));
+        state.toggle(20);
+        assert!(state.select_tab(Some(20)));
+        assert!(!state.active);
+        assert!(state.select_tab(Some(10)));
+        assert!(state.active);
+    }
+
+    #[test]
+    fn held_toggle_is_consumed_after_switching_tabs() {
+        let mut state = InputPassthrough::default();
+        let key = KeyCode::Function(11);
         assert_eq!(
-            a.route_key(&KeyCode::Char('a'), None, true, false),
-            KeyRoute::Bindings
+            state.route_key(&key, Some(95), true, true),
+            KeyRoute::Toggle
         );
+        state.toggle(1);
+        state.select_tab(Some(1));
+        state.select_tab(Some(2));
+        assert_eq!(
+            state.route_key(&key, Some(95), true, true),
+            KeyRoute::Consume
+        );
+        assert_eq!(
+            state.route_key(&key, Some(95), false, true),
+            KeyRoute::Consume
+        );
+        assert!(!state.active);
+        assert_eq!(
+            state.route_key(&key, Some(95), true, true),
+            KeyRoute::Toggle
+        );
+    }
+
+    #[test]
+    fn closing_a_tab_and_reloading_clear_the_right_modes() {
+        let mut state = InputPassthrough::default();
+        state.toggle(1);
+        state.toggle(2);
+        state.select_tab(Some(1));
+        state.retain_tabs(|id| id != 1);
+        assert!(state.select_tab(None));
+        assert!(!state.active);
+        assert!(!state.select_tab(Some(3)));
+        assert!(state.select_tab(Some(2)));
+        state.toggle(3);
+        state.reset_tabs();
+        assert!(state.select_tab(Some(2)));
+        assert!(!state.select_tab(Some(3)));
+        assert!(!state.active);
     }
 
     #[test]
