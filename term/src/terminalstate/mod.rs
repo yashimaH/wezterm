@@ -1396,8 +1396,10 @@ impl TerminalState {
                 self.left_and_right_margin_mode = false;
                 self.screen.activate_alt_screen(self.seqno);
                 self.screen.saved_cursor().take();
+                self.screen.keyboard_stack.clear();
                 self.screen.activate_primary_screen(self.seqno);
                 self.screen.saved_cursor().take();
+                self.screen.keyboard_stack.clear();
                 self.kitty_remove_all_placements(true);
 
                 self.reverse_wraparound_mode = false;
@@ -2890,11 +2892,12 @@ impl TerminalState {
     }
 
     pub fn get_keyboard_encoding(&self) -> KeyboardEncoding {
-        self.screen()
-            .keyboard_stack
-            .last()
-            .copied()
-            .unwrap_or(self.keyboard_encoding)
+        match self.screen().keyboard_stack.last().copied() {
+            Some(KeyboardEncoding::Kitty(flags)) if !flags.is_empty() => {
+                KeyboardEncoding::Kitty(flags)
+            }
+            _ => self.keyboard_encoding,
+        }
     }
 }
 
@@ -2978,6 +2981,18 @@ mod test {
         assert_eq!(response, "\x1bP1+r7369746D=1B5B336D\x1b\\");
     }
 
+    #[derive(Debug)]
+    struct KittyTestConfig;
+
+    impl crate::TerminalConfiguration for KittyTestConfig {
+        fn color_palette(&self) -> ColorPalette {
+            ColorPalette::default()
+        }
+        fn enable_kitty_keyboard(&self) -> bool {
+            true
+        }
+    }
+
     fn feed_bytes(state: &mut TerminalState, bytes: &[u8]) {
         let mut parser = termwiz::escape::parser::Parser::new();
         let mut actions = Vec::new();
@@ -3028,5 +3043,74 @@ mod test {
             feed_bytes(&mut state, b"\x1b]0;Shell\x07");
             assert_eq!(state.get_title(), "Shell");
         }
+    }
+
+    #[test]
+    fn kitty_keyboard_zero_flags_restores_underlying_win32_encoding() {
+        use wezterm_escape_parser::csi::KittyKeyboardFlags;
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let (flushed, flushed_rx) = channel();
+        let writer = Box::new(CaptureWriter {
+            buffer: Arc::clone(&buffer),
+            flushed,
+        });
+        let mut state = TerminalState::new(
+            TerminalSize::default(),
+            Arc::new(KittyTestConfig),
+            "WezTerm",
+            "O_o",
+            writer,
+        );
+
+        // ConPTY enables Win32 input mode on startup.
+        feed_bytes(&mut state, b"\x1b[?9001h");
+        assert_eq!(state.get_keyboard_encoding(), KeyboardEncoding::Win32);
+
+        // App enables Kitty keyboard mode via SetKittyState (CSI = 1 ; 1 u)
+        // and then disables it via CSI = 0 ; 1 u.
+        feed_bytes(&mut state, b"\x1b[=1;1u");
+        assert_eq!(
+            state.get_keyboard_encoding(),
+            KeyboardEncoding::Kitty(KittyKeyboardFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+        feed_bytes(&mut state, b"\x1b[=0;1u");
+        assert_eq!(state.get_keyboard_encoding(), KeyboardEncoding::Win32);
+
+        // App pushes Kitty flags (CSI > 1 u), nested child pushes 0 (CSI > 0 u),
+        // queries support (CSI ? u -> ?0u), and pops (CSI < u) back to Kitty(1).
+        feed_bytes(&mut state, b"\x1b[>1u");
+        assert_eq!(
+            state.get_keyboard_encoding(),
+            KeyboardEncoding::Kitty(KittyKeyboardFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+        feed_bytes(&mut state, b"\x1b[>0u");
+        assert_eq!(state.get_keyboard_encoding(), KeyboardEncoding::Win32);
+
+        buffer.lock().unwrap().clear();
+        feed_bytes(&mut state, b"\x1b[?u");
+        flushed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("terminal did not flush kitty query response");
+        assert_eq!(
+            String::from_utf8(buffer.lock().unwrap().clone()).unwrap(),
+            "\x1b[?0u"
+        );
+
+        feed_bytes(&mut state, b"\x1b[<u");
+        assert_eq!(
+            state.get_keyboard_encoding(),
+            KeyboardEncoding::Kitty(KittyKeyboardFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+
+        // Popping the outer frame restores Win32 input mode.
+        feed_bytes(&mut state, b"\x1b[<u");
+        assert_eq!(state.get_keyboard_encoding(), KeyboardEncoding::Win32);
+
+        // DECSTR clears both stacks and preserves the underlying input mode.
+        feed_bytes(&mut state, b"\x1b[>1u\x1b[?1049h\x1b[>2u\x1b[!p");
+        assert_eq!(state.get_keyboard_encoding(), KeyboardEncoding::Win32);
+        feed_bytes(&mut state, b"\x1b[?1049h");
+        assert_eq!(state.get_keyboard_encoding(), KeyboardEncoding::Win32);
     }
 }
