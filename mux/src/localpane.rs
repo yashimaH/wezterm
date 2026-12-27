@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::TryInto;
 use std::io::{Result as IoResult, Write};
 use std::ops::Range;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use termwiz::escape::csi::{Sgr, CSI};
@@ -36,6 +38,12 @@ use wezterm_term::{
 };
 
 const PROC_INFO_CACHE_TTL: Duration = Duration::from_millis(300);
+/// Each refresh on Windows snapshots every process on the system.
+const PROC_LIST_CACHE_TTL: Duration = if cfg!(windows) {
+    Duration::from_secs(2)
+} else {
+    PROC_INFO_CACHE_TTL
+};
 
 #[derive(Debug)]
 enum ProcessState {
@@ -56,6 +64,52 @@ struct CachedProcInfo {
     root: LocalProcessInfo,
     updated: Instant,
     foreground: LocalProcessInfo,
+}
+
+impl CachedProcInfo {
+    #[cfg(windows)]
+    fn apply_refresh(&mut self, previous_update: Instant, refreshed: Self) {
+        // A FetchImmediate lookup may have replaced the expired entry while
+        // the worker was taking its snapshot. Keep that newer result.
+        if self.updated == previous_update {
+            *self = refreshed;
+        }
+    }
+
+    fn fetch(pid: u32) -> Option<Self> {
+        let root = LocalProcessInfo::with_root_pid(pid)?;
+
+        // Windows doesn't have any job control or session concept,
+        // so we infer that the equivalent to the process group
+        // leader is the most recently spawned program running
+        // in the console
+        let mut youngest = &root;
+
+        fn find_youngest<'a>(proc: &'a LocalProcessInfo, youngest: &mut &'a LocalProcessInfo) {
+            if proc.start_time >= youngest.start_time {
+                *youngest = proc;
+            }
+
+            for child in proc.children.values() {
+                #[cfg(windows)]
+                if child.console == 0 {
+                    continue;
+                }
+                find_youngest(child, youngest);
+            }
+        }
+
+        find_youngest(&root, &mut youngest);
+        let mut foreground = youngest.clone();
+        foreground.children.clear();
+
+        log::trace!("CachedProcInfo updated");
+        Some(Self {
+            root,
+            foreground,
+            updated: Instant::now(),
+        })
+    }
 }
 
 /// This is a bit horrible; it can take 700us to tcgetpgrp, so if we have
@@ -129,7 +183,9 @@ pub struct LocalPane {
     writer: Mutex<Box<dyn Write + Send>>,
     domain_id: DomainId,
     tmux_domain: Mutex<Option<Arc<TmuxDomainState>>>,
-    proc_list: Mutex<Option<CachedProcInfo>>,
+    proc_list: Arc<Mutex<Option<CachedProcInfo>>>,
+    #[cfg(windows)]
+    proc_list_updating: Arc<AtomicBool>,
     #[cfg(unix)]
     leader: Arc<Mutex<Option<CachedLeaderInfo>>>,
     command_description: String,
@@ -1033,7 +1089,9 @@ impl LocalPane {
             writer: Mutex::new(writer),
             domain_id,
             tmux_domain: Mutex::new(None),
-            proc_list: Mutex::new(None),
+            proc_list: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            proc_list_updating: Arc::new(AtomicBool::new(false)),
             #[cfg(unix)]
             leader: Arc::new(Mutex::new(None)),
             command_description,
@@ -1090,51 +1148,43 @@ impl LocalPane {
         policy: CachePolicy,
     ) -> Option<MappedMutexGuard<'_, CachedProcInfo>> {
         if let ProcessState::Running { pid: Some(pid), .. } = &*self.process.lock() {
+            let pid = *pid;
             let mut proc_list = self.proc_list.lock();
 
-            let expired = policy == CachePolicy::FetchImmediate
-                || proc_list
-                    .as_ref()
-                    .map(|info| info.updated.elapsed() > PROC_INFO_CACHE_TTL)
-                    .unwrap_or(true);
-
-            if expired {
-                log::trace!("CachedProcInfo expired, refresh");
-                let root = LocalProcessInfo::with_root_pid(*pid)?;
-
-                // Windows doesn't have any job control or session concept,
-                // so we infer that the equivalent to the process group
-                // leader is the most recently spawned program running
-                // in the console
-                let mut youngest = &root;
-
-                fn find_youngest<'a>(
-                    proc: &'a LocalProcessInfo,
-                    youngest: &mut &'a LocalProcessInfo,
-                ) {
-                    if proc.start_time >= youngest.start_time {
-                        *youngest = proc;
-                    }
-
-                    for child in proc.children.values() {
-                        #[cfg(windows)]
-                        if child.console == 0 {
-                            continue;
+            match (policy, proc_list.as_ref()) {
+                (CachePolicy::AllowStale, Some(info))
+                    if info.updated.elapsed() <= PROC_LIST_CACHE_TTL => {}
+                #[cfg(windows)]
+                (CachePolicy::AllowStale, Some(info)) => {
+                    // Taking the snapshot is slow on Windows; serve the stale
+                    // data and refresh off the calling (GUI) thread.
+                    if !self.proc_list_updating.swap(true, Ordering::AcqRel) {
+                        let previous_update = info.updated;
+                        let proc_list = Arc::clone(&self.proc_list);
+                        let updating = Arc::clone(&self.proc_list_updating);
+                        struct ResetUpdating(Arc<AtomicBool>);
+                        impl Drop for ResetUpdating {
+                            fn drop(&mut self) {
+                                self.0.store(false, Ordering::Release);
+                            }
                         }
-                        find_youngest(child, youngest);
+                        let guard = ResetUpdating(updating);
+                        if let Err(err) = std::thread::Builder::new().spawn(move || {
+                            let _guard = guard;
+                            if let Some(refreshed) = CachedProcInfo::fetch(pid) {
+                                if let Some(current) = proc_list.lock().as_mut() {
+                                    current.apply_refresh(previous_update, refreshed);
+                                }
+                            }
+                        }) {
+                            log::warn!("Unable to refresh process list: {err}");
+                        }
                     }
                 }
-
-                find_youngest(&root, &mut youngest);
-                let mut foreground = youngest.clone();
-                foreground.children.clear();
-
-                proc_list.replace(CachedProcInfo {
-                    root,
-                    foreground,
-                    updated: Instant::now(),
-                });
-                log::trace!("CachedProcInfo updated");
+                _ => {
+                    log::trace!("Refreshing process list synchronously");
+                    proc_list.replace(CachedProcInfo::fetch(pid)?);
+                }
             }
 
             return Some(MutexGuard::map(proc_list, |info| info.as_mut().unwrap()));
@@ -1150,6 +1200,27 @@ impl LocalPane {
             None
         }
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn background_refresh_cannot_overwrite_an_immediate_lookup() {
+    let root = LocalProcessInfo::with_root_pid(std::process::id()).unwrap();
+    let snapshot = |updated| CachedProcInfo {
+        root: root.clone(),
+        foreground: root.clone(),
+        updated,
+    };
+    let expired = Instant::now();
+    let immediate = expired + PROC_LIST_CACHE_TTL + Duration::from_secs(1);
+    let completion = immediate + Duration::from_millis(1);
+    let mut entry = snapshot(immediate);
+
+    // Finishing later doesn't mean the worker saw a newer process list.
+    entry.apply_refresh(expired, snapshot(completion));
+    assert_eq!(entry.updated, immediate);
+    entry.apply_refresh(immediate, snapshot(completion));
+    assert_eq!(entry.updated, completion);
 }
 
 impl Drop for LocalPane {
