@@ -317,8 +317,12 @@ impl<'a> Performer<'a> {
             }
         }
         match action {
-            Action::Print(c) => self.print(c),
+            Action::Print(c) => {
+                self.suppress_initial_title_change = false;
+                self.print(c);
+            }
             Action::PrintString(s) => {
+                self.suppress_initial_title_change = false;
                 for c in s.chars() {
                     self.print(c)
                 }
