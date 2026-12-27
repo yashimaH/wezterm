@@ -14,15 +14,28 @@ and/or the build for the terminal project make some more progress.
 
 https://github.com/wezterm/wezterm/issues/1927
 
-These assets were built by cloning the ms-terminal repo and running:
+## Current version
 
-```
-.\tools\razzle.cmd
-bcz rel
-```
+`1.25.261221001`, the x64 files from
+`Microsoft.Windows.Console.ConPTY.1.25.261221001.nupkg`, attached to
+https://github.com/microsoft/terminal/releases/tag/v1.25.3551.0
 
-then the files can be copied from `bin/x64/Release` to this location.
+## Updating
 
-It's possible that you'll need to download this runtime support package
-from MS in order for this to work:
-https://www.microsoft.com/en-us/download/details.aspx?id=53175
+1. Download the `Microsoft.Windows.Console.ConPTY` nupkg from a stable
+   (not preview) release at https://github.com/microsoft/terminal/releases
+   and check its SHA-256 against the digest shown on the release page.
+2. A nupkg is a zip file. Extract it and copy these two files here. Always
+   replace both from the same package:
+   - `runtimes/win-x64/native/conpty.dll`
+   - `build/native/runtimes/x64/OpenConsole.exe`
+3. Check that both have a valid Microsoft signature and the same version:
+
+   ```powershell
+   Get-Item conpty.dll, OpenConsole.exe | ForEach-Object {
+     $_.VersionInfo.FileVersion
+     Get-AuthenticodeSignature $_
+   }
+   ```
+
+4. Update the version above and in `docs/changelog.md`.
