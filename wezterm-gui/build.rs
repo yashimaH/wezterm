@@ -45,8 +45,16 @@ fn main() {
         for name in &["conpty.dll", "OpenConsole.exe"] {
             let dest_name = exe_output_dir.join(name);
             let src_name = conhost_dir.join(name);
+            println!("cargo:rerun-if-changed={}", src_name.display());
 
-            if !dest_name.exists() {
+            // Compare contents rather than just checking for existence:
+            // these two files must come from the same build, and an existing
+            // target directory would otherwise keep the old pair forever
+            // after the bundled version is updated.
+            let src_data = std::fs::read(&src_name)
+                .context(format!("read {}", src_name.display()))
+                .unwrap();
+            if std::fs::read(&dest_name).ok().as_ref() != Some(&src_data) {
                 std::fs::copy(&src_name, &dest_name)
                     .context(format!(
                         "copy {} -> {}",
