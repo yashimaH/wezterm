@@ -330,7 +330,7 @@ As features stabilize some brief notes about them will accumulate here.
   query parameters without a value and base64 padding. #6321
 
 #### Updated
-* Bundled conpty.dll and OpenConsole.exe to build 1.22.250204002.nupkg
+* Bundled conpty.dll and OpenConsole.exe to build 1.25.261221001.nupkg
 * Bundled harfbuzz to 11.2.1
 * Bundled libssh to 0.11.1
 * Bundled freetype to 2.13.3
