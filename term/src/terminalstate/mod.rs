@@ -1409,6 +1409,13 @@ impl TerminalState {
                 self.g1_charset = CharSet::Ascii;
             }
             Device::RequestPrimaryDeviceAttributes => {
+                // ConPTY 1.25+ emits DA1 during startup instead of an initial
+                // synthetic OSC 0 title sequence. Clear the one-shot title
+                // suppression flag so the user's first real OSC 0 title change
+                // is not swallowed later in the session.
+                if self.enable_conpty_quirks {
+                    self.suppress_initial_title_change = false;
+                }
                 let mut ident = "\x1b[?65".to_string(); // Vt500
                 ident.push_str(";4"); // Sixel graphics
                 ident.push_str(";6"); // Selective erase
@@ -2969,5 +2976,57 @@ mod test {
         let response = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
         // 7369746D is hex for "sitm"; 1B5B336D is hex for the SGR italics sequence.
         assert_eq!(response, "\x1bP1+r7369746D=1B5B336D\x1b\\");
+    }
+
+    fn feed_bytes(state: &mut TerminalState, bytes: &[u8]) {
+        let mut parser = termwiz::escape::parser::Parser::new();
+        let mut actions = Vec::new();
+        parser.parse(bytes, |action| actions.push(action));
+        let mut performer = performer::Performer::new(state);
+        for action in actions {
+            performer.perform(action);
+        }
+    }
+
+    #[test]
+    fn conpty_125_startup_preserves_first_user_title_change() {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let (mut state, _rx) = capture_terminal(&buffer);
+        state.enable_conpty_quirks();
+
+        // ConPTY 1.25 startup handshake emits no OSC 0 title change.
+        feed_bytes(
+            &mut state,
+            b"\x1b[1t\x1b[6n\x1b[c\x1b[?1004h\x1b[?9001h\x1b[1;1H",
+        );
+        assert_eq!(state.get_title(), "wezterm");
+
+        // The first real OSC 0 title change from the shell/user must not be swallowed.
+        feed_bytes(&mut state, b"\x1b]0;My Workspace\x07");
+        assert_eq!(state.get_title(), "My Workspace");
+
+        // Legacy inbox conhost (which emits OSC 0 before any DA1 or printable output)
+        // still has its synthetic startup title suppressed.
+        let (mut legacy_state, _rx2) = capture_terminal(&buffer);
+        legacy_state.enable_conpty_quirks();
+        feed_bytes(
+            &mut legacy_state,
+            b"\x1b]0;C:\\Windows\\system32\\cmd.exe\x07",
+        );
+        assert_eq!(legacy_state.get_title(), "wezterm");
+        feed_bytes(&mut legacy_state, b"\x1b]0;Real Title\x07");
+        assert_eq!(legacy_state.get_title(), "Real Title");
+    }
+
+    #[test]
+    fn printable_output_ends_conpty_title_suppression_without_da1() {
+        for action in [Action::Print('>'), Action::PrintString("prompt".to_owned())] {
+            let buffer = Arc::new(Mutex::new(Vec::new()));
+            let (mut state, _rx) = capture_terminal(&buffer);
+            state.enable_conpty_quirks();
+            performer::Performer::new(&mut state).perform(action);
+            feed_bytes(&mut state, b"\x1b]0;Shell\x07");
+            assert_eq!(state.get_title(), "Shell");
+        }
     }
 }
