@@ -28,6 +28,16 @@ pub const PSEUDOCONSOLE_WIN32_INPUT_MODE: u32 = 0x4;
 #[allow(dead_code)]
 pub const PSEUDOCONSOLE_PASSTHROUGH_MODE: u32 = 0x8;
 
+fn flags(inherit_cursor: bool) -> u32 {
+    PSEUDOCONSOLE_RESIZE_QUIRK
+        | PSEUDOCONSOLE_WIN32_INPUT_MODE
+        | if inherit_cursor {
+            PSEUDOCONSOLE_INHERIT_CURSOR
+        } else {
+            0
+        }
+}
+
 shared_library!(ConPtyFuncs,
     pub fn CreatePseudoConsole(
         size: COORD,
@@ -128,7 +138,12 @@ impl Drop for PseudoCon {
 }
 
 impl PseudoCon {
-    pub fn new(size: COORD, input: FileDescriptor, output: FileDescriptor) -> Result<Self, Error> {
+    pub fn new(
+        size: COORD,
+        input: FileDescriptor,
+        output: FileDescriptor,
+        inherit_cursor: bool,
+    ) -> Result<Self, Error> {
         let mut con: HPCON = INVALID_HANDLE_VALUE;
         let ConPty { funcs, extra_flags } = CURRENT_CONPTY.lock().unwrap().clone();
         let result = unsafe {
@@ -136,10 +151,7 @@ impl PseudoCon {
                 size,
                 input.as_raw_handle(),
                 output.as_raw_handle(),
-                (PSEUDOCONSOLE_INHERIT_CURSOR
-                    | PSEUDOCONSOLE_RESIZE_QUIRK
-                    | PSEUDOCONSOLE_WIN32_INPUT_MODE)
-                    | extra_flags,
+                flags(inherit_cursor) | extra_flags,
                 &mut con,
             )
         };
@@ -234,6 +246,13 @@ mod test {
 
     fn current_funcs() -> Arc<ConPtyFuncs> {
         CURRENT_CONPTY.lock().unwrap().funcs.clone()
+    }
+
+    #[test]
+    fn cursor_inheritance_is_optional() {
+        assert_ne!(flags(true) & PSEUDOCONSOLE_INHERIT_CURSOR, 0);
+        assert_eq!(flags(false) & PSEUDOCONSOLE_INHERIT_CURSOR, 0);
+        assert_eq!(flags(true) & !PSEUDOCONSOLE_INHERIT_CURSOR, flags(false));
     }
 
     /// The implementation is shared by the whole process, so one test does it all.
