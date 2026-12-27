@@ -597,21 +597,38 @@ impl CommandBuilder {
     fn search_path(&self, exe: &OsStr) -> OsString {
         if let Some(path) = self.get_env("PATH") {
             let extensions = self.get_env("PATHEXT").unwrap_or(OsStr::new(".EXE"));
+            let mut exts = pathext_extensions(extensions);
+            // Never let tool.exe.cmd shadow tool.exe, even earlier on PATH.
+            // A dotted stem such as pip3.12 still needs extension lookup.
+            if let Some(ext) = Path::new(exe).extension() {
+                if ["exe", "com", "bat", "cmd"]
+                    .iter()
+                    .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+                    || exts.iter().any(|suffix| ext.eq_ignore_ascii_case(suffix))
+                {
+                    exts.clear();
+                }
+            }
             for path in std::env::split_paths(&path) {
-                // Check for exactly the user's string in this path dir
                 let candidate = path.join(&exe);
-                if candidate.exists() {
-                    return candidate.into_os_string();
+
+                // Try tacking on the PATHEXT extensions first, like cmd.exe
+                // does: npm and others install an extensionless shell script
+                // next to the `.cmd` file, and CreateProcessW can't run that.
+                // The extension is appended rather than substituted, so that
+                // eg: `pip3.12` finds `pip3.12.exe`.
+                for ext in &exts {
+                    let mut with_ext = candidate.clone().into_os_string();
+                    with_ext.push(".");
+                    with_ext.push(ext);
+                    if Path::new(&with_ext).is_file() {
+                        return with_ext;
+                    }
                 }
 
-                // otherwise try tacking on some extensions.
-                // Note that this really replaces the extension in the
-                // user specified path, so this is potentially wrong.
-                for ext in pathext_extensions(extensions) {
-                    let path = path.join(&exe).with_extension(ext);
-                    if path.exists() {
-                        return path.into_os_string();
-                    }
+                // otherwise check for exactly the user's string in this path dir
+                if candidate.is_file() {
+                    return candidate.into_os_string();
                 }
             }
         }
@@ -802,6 +819,51 @@ mod tests {
             pathext_extensions(OsStr::new("EXE; .CMD ")),
             vec!["EXE", "CMD"]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_search_path_pathext() {
+        // npm and similar tools install an extensionless shell script
+        // (for git-bash) next to the .cmd wrapper. CreateProcessW can
+        // only run the latter, so PATHEXT must be tried first.
+        let dir =
+            std::env::temp_dir().join(format!("wezterm-pty-search-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("grunt"), "#!/bin/sh\n").unwrap();
+        std::fs::write(dir.join("grunt.cmd"), "@echo off\r\n").unwrap();
+        std::fs::write(dir.join("pip3.12.exe"), "").unwrap();
+        std::fs::write(dir.join("tool.exe"), "").unwrap();
+        std::fs::write(dir.join("tool.exe.cmd"), "").unwrap();
+        let earlier = dir.join("earlier");
+        std::fs::create_dir_all(&earlier).unwrap();
+        std::fs::write(earlier.join("tool.exe.cmd"), "").unwrap();
+
+        let mut cmd = CommandBuilder::new("dummy");
+        cmd.env("PATH", &dir);
+        cmd.env("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+        let grunt = cmd.search_path(OsStr::new("grunt"));
+        let explicit = cmd.search_path(OsStr::new("grunt.cmd"));
+        let tool = cmd.search_path(OsStr::new("tool.exe"));
+        let absolute = cmd.search_path(dir.join("tool.exe").as_os_str());
+        // The extension is appended rather than replacing the `.12`
+        let pip = cmd.search_path(OsStr::new("pip3.12"));
+
+        // An empty PATHEXT entry must not select the extensionless file
+        cmd.env("PATHEXT", ".COM;;CMD");
+        let grunt_empty_ext = cmd.search_path(OsStr::new("grunt"));
+        cmd.env("PATH", std::env::join_paths([&earlier, &dir]).unwrap());
+        let from_path = cmd.search_path(OsStr::new("tool.exe"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(grunt, dir.join("grunt.CMD").into_os_string());
+        assert_eq!(explicit, dir.join("grunt.cmd").into_os_string());
+        assert_eq!(tool, dir.join("tool.exe").into_os_string());
+        assert_eq!(absolute, dir.join("tool.exe").into_os_string());
+        assert_eq!(from_path, dir.join("tool.exe").into_os_string());
+        assert_eq!(pip, dir.join("pip3.12.EXE").into_os_string());
+        assert_eq!(grunt_empty_ext, dir.join("grunt.CMD").into_os_string());
     }
 
     #[cfg(unix)]
