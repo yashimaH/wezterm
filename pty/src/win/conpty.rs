@@ -6,10 +6,32 @@ use filedescriptor::{FileDescriptor, Pipe};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::System::Console::COORD;
 
+// Keep the public empty struct constructible as ConPtySystem {}.
 #[derive(Default)]
 pub struct ConPtySystem {}
 
+impl ConPtySystem {
+    /// Choose whether new pseudoconsoles request the parent's cursor position.
+    /// Disabling this request does not suppress other startup queries such
+    /// as DA1 from ConPTY 1.25.
+    pub fn inherit_cursor(&self, inherit: bool) -> impl PtySystem + Send {
+        ConfiguredConPtySystem {
+            inherit_cursor: inherit,
+        }
+    }
+}
+
 impl PtySystem for ConPtySystem {
+    fn openpty(&self, size: PtySize) -> anyhow::Result<PtyPair> {
+        self.inherit_cursor(true).openpty(size)
+    }
+}
+
+struct ConfiguredConPtySystem {
+    inherit_cursor: bool,
+}
+
+impl PtySystem for ConfiguredConPtySystem {
     fn openpty(&self, size: PtySize) -> anyhow::Result<PtyPair> {
         let stdin = Pipe::new()?;
         let stdout = Pipe::new()?;
@@ -21,6 +43,7 @@ impl PtySystem for ConPtySystem {
             },
             stdin.read,
             stdout.write,
+            self.inherit_cursor,
         )?;
 
         let master = ConPtyMasterPty {
