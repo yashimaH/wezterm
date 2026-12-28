@@ -9,7 +9,7 @@ use config::{
 use dwrote::{FontDescriptor, FontStretch, FontStyle, FontWeight};
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use winapi::shared::windef::{HDC, HFONT};
 use winapi::um::dwrite::*;
 use winapi::um::winbase::MulDiv;
@@ -22,10 +22,85 @@ use winapi::um::wingdi::{
 /// functions provided by the font-loader crate.
 pub struct GdiFontLocator {}
 
+// GDI can return the same TTC for several faces. Share only identical
+// bytes, keeping each face's name and index independent of the backing data.
+fn share_font_data(data: Box<[u8]>) -> Arc<Box<[u8]>> {
+    static LIVE: Mutex<Vec<Weak<Box<[u8]>>>> = Mutex::new(Vec::new());
+    let mut live = LIVE.lock().unwrap();
+    live.retain(|entry| entry.strong_count() != 0);
+    for existing in live.iter().filter_map(Weak::upgrade) {
+        if existing.as_ref() == &data {
+            return existing;
+        }
+    }
+    let data = Arc::new(data);
+    live.push(Arc::downgrade(&data));
+    data
+}
+
+#[test]
+fn share_only_identical_live_fonts() {
+    let first = share_font_data(Box::new([1, 2]));
+    let same = share_font_data(Box::new([1, 2]));
+    let other = share_font_data(Box::new([1, 3]));
+    assert!(Arc::ptr_eq(&first, &same));
+    assert!(!Arc::ptr_eq(&first, &other));
+    let weak = Arc::downgrade(&first);
+    drop((first, same));
+    assert!(weak.upgrade().is_none());
+}
+
+// Resolve the actual GDI selection, including localized family names and
+// substitutions. The on-disk FreeType and HarfBuzz paths can map the file.
+unsafe fn selected_font_path(hdc: HDC) -> Option<std::path::PathBuf> {
+    use std::ptr::null_mut;
+    use winapi::Interface;
+    use wio::com::ComPtr;
+
+    let mut factory = null_mut();
+    if DWriteCreateFactory(
+        DWRITE_FACTORY_TYPE_SHARED,
+        &IDWriteFactory::uuidof(),
+        &mut factory,
+    ) != 0
+    {
+        return None;
+    }
+    // Each successful COM call transfers one reference to the caller.
+    let factory = ComPtr::<IDWriteFactory>::from_raw(factory.cast());
+    let mut interop = null_mut();
+    if factory.GetGdiInterop(&mut interop) != 0 {
+        return None;
+    }
+    let interop = ComPtr::from_raw(interop);
+    let mut face = null_mut();
+    if interop.CreateFontFaceFromHdc(hdc, &mut face) != 0 {
+        return None;
+    }
+    let face = dwrote::FontFace::take(ComPtr::from_raw(face));
+    let files = face.files().ok()?;
+    let [file] = files.as_slice() else {
+        return None;
+    };
+    let path = file.font_file_path().ok()?;
+    std::fs::File::open(&path).ok()?;
+    Some(path)
+}
+
 fn extract_raw_font_data(font: HFONT, name: &str) -> anyhow::Result<FontDataSource> {
     unsafe {
         let hdc = CreateCompatibleDC(std::ptr::null_mut());
-        SelectObject(hdc, font as *mut _);
+        if hdc.is_null() {
+            anyhow::bail!("CreateCompatibleDC failed");
+        }
+        if SelectObject(hdc, font as *mut _).is_null() {
+            DeleteDC(hdc);
+            anyhow::bail!("Could not select font {name}");
+        }
+        if let Some(path) = selected_font_path(hdc) {
+            DeleteDC(hdc);
+            return Ok(FontDataSource::OnDisk(path));
+        }
 
         // GetFontData can retrieve different parts of the font data.
         // We want to fetch the entire font file, but things are made
@@ -62,7 +137,7 @@ fn extract_raw_font_data(font: HFONT, name: &str) -> anyhow::Result<FontDataSour
         let data = data?;
 
         Ok(FontDataSource::Memory {
-            data: Arc::new(data.into_boxed_slice()),
+            data: share_font_data(data.into_boxed_slice()),
             name: name.to_string(),
         })
     }

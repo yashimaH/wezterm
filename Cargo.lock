@@ -7102,6 +7102,7 @@ dependencies = [
  "wezterm-term",
  "wezterm-toast-notification",
  "winapi",
+ "wio",
 ]
 
 [[package]]
