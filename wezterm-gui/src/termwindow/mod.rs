@@ -1372,8 +1372,11 @@ impl TermWindow {
                     self.update_title_post_status();
                 }
                 MuxNotification::TabResized(_) => {
-                    // Also handled by wezterm-client
-                    self.update_title_post_status();
+                    // Also handled by wezterm-client.
+                    // Zooming only changes the tab, so emit the status event here;
+                    // otherwise a status that shows the zoom state stays stale
+                    // until the next status_update_interval tick.
+                    self.update_title();
                 }
                 MuxNotification::TabTitleChanged { .. } => {
                     self.update_title_post_status();
