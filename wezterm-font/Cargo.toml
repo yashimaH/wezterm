@@ -46,6 +46,7 @@ fontconfig.workspace = true
 [target."cfg(windows)".dependencies]
 dwrote.workspace = true
 winapi.workspace = true
+wio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa.workspace = true
