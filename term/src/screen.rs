@@ -15,7 +15,7 @@ use wezterm_surface::SequenceNo;
 #[derive(Debug, Clone)]
 pub struct Screen {
     /// Holds the line data that comprises the screen contents.
-    /// This is allocated with capacity for the entire scrollback.
+    /// Storage grows as lines scroll off the screen.
     /// The last N lines are the visible lines, with those prior being
     /// the lines that have scrolled off the top of the screen.
     /// Index 0 is the topmost line of the screen/scrollback (depending
@@ -55,6 +55,29 @@ fn scrollback_size(config: &Arc<dyn TerminalConfiguration>, allow_scrollback: bo
     }
 }
 
+#[test]
+fn scrollback_storage_grows_on_demand() {
+    #[derive(Debug)]
+    struct Config;
+    impl TerminalConfiguration for Config {
+        fn color_palette(&self) -> crate::color::ColorPalette {
+            Default::default()
+        }
+        fn scrollback_size(&self) -> usize {
+            30_000
+        }
+    }
+    let config: Arc<dyn TerminalConfiguration> = Arc::new(Config);
+    let mut size = TerminalSize::default();
+    let mut screen = Screen::new(size, &config, true, 0, config.bidi_mode());
+    assert_eq!(screen.lines.capacity(), size.rows);
+    size.rows += 1;
+    size.cols += 1;
+    screen.resize(size, CursorPosition::default(), 1, false);
+    assert_eq!(screen.lines.len(), size.rows);
+    assert!(screen.lines.capacity() < config.scrollback_size());
+}
+
 impl Screen {
     /// Create a new Screen with the specified dimensions.
     /// The Cells in the viewable portion of the screen are set to the
@@ -69,8 +92,7 @@ impl Screen {
         let physical_rows = size.rows.max(1);
         let physical_cols = size.cols.max(1);
 
-        let mut lines =
-            VecDeque::with_capacity(physical_rows + scrollback_size(config, allow_scrollback));
+        let mut lines = VecDeque::with_capacity(physical_rows);
         for _ in 0..physical_rows {
             let mut line = Line::new(seqno);
             bidi_mode.apply_to_line(&mut line, seqno);
@@ -230,12 +252,6 @@ impl Screen {
         } else {
             (cursor.x, cursor_phys)
         };
-
-        let capacity = physical_rows + self.scrollback_size();
-        let current_capacity = self.lines.capacity();
-        if capacity > current_capacity {
-            self.lines.reserve(capacity - current_capacity);
-        }
 
         // If we resized wider and the rewrap resulted in fewer
         // lines than the viewport size, or we resized taller,
