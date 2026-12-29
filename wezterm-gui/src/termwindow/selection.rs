@@ -1,6 +1,6 @@
 use crate::selection::{Selection, SelectionCoordinate, SelectionMode, SelectionRange};
 use ::window::WindowOps;
-use mux::pane::{Pane, PaneId};
+use mux::pane::{LogicalLine, Pane, PaneId};
 use std::cell::RefMut;
 use std::ops::Range;
 use std::sync::Arc;
@@ -40,86 +40,22 @@ impl super::TermWindow {
 
     /// Returns the selection region as a series of Line
     pub fn selection_lines(&self, pane: &Arc<dyn Pane>) -> Vec<Line> {
-        let mut result = vec![];
-
-        let rectangular = self.selection(pane.pane_id()).rectangular;
-        if let Some(sel) = self
-            .selection(pane.pane_id())
-            .range
-            .as_ref()
-            .map(|r| r.normalize())
-        {
-            let mut last_was_wrapped = false;
-            let first_row = sel.rows().start;
-            let last_row = sel.rows().end;
-
-            for line in pane.get_logical_lines(sel.rows()) {
-                if result.is_empty() || !last_was_wrapped {
-                    result.push(Line::with_width(0, line.physical_lines[0].current_seqno()));
-                }
-                let last_idx = line.physical_lines.len().saturating_sub(1);
-                for (idx, phys) in line.physical_lines.iter().enumerate() {
-                    let this_row = line.first_row + idx as StableRowIndex;
-                    if this_row >= first_row && this_row < last_row {
-                        let cols = sel.cols_for_row(this_row, rectangular, phys);
-                        last_was_wrapped = cols.end >= phys.len() && phys.last_cell_was_wrapped();
-                        let mut col_span = phys.columns_as_line(cols);
-                        let seqno = col_span.current_seqno();
-                        // Only trim trailing whitespace if we are the last line
-                        // in a wrapped sequence
-                        if idx == last_idx {
-                            col_span.prune_trailing_blanks(seqno);
-                        }
-
-                        result
-                            .last_mut()
-                            .map(|line| line.append_line(col_span, seqno));
-                    }
-                }
-            }
-        }
-
-        result
+        let selection = *self.selection(pane.pane_id());
+        let Some(range) = selection.range.map(|range| range.normalize()) else {
+            return vec![];
+        };
+        let lines = pane.get_logical_lines(range.rows());
+        lines_from_selection(&range, selection.rectangular, &lines)
     }
 
     /// Returns the selection text only
     pub fn selection_text(&self, pane: &Arc<dyn Pane>) -> String {
-        let mut s = String::new();
-        let rectangular = self.selection(pane.pane_id()).rectangular;
-        if let Some(sel) = self
-            .selection(pane.pane_id())
-            .range
-            .as_ref()
-            .map(|r| r.normalize())
-        {
-            let mut last_was_wrapped = false;
-            let first_row = sel.rows().start;
-            let last_row = sel.rows().end;
-
-            for line in pane.get_logical_lines(sel.rows()) {
-                if !s.is_empty() && !last_was_wrapped {
-                    s.push('\n');
-                }
-                let last_idx = line.physical_lines.len().saturating_sub(1);
-                for (idx, phys) in line.physical_lines.iter().enumerate() {
-                    let this_row = line.first_row + idx as StableRowIndex;
-                    if this_row >= first_row && this_row < last_row {
-                        let cols = sel.cols_for_row(this_row, rectangular, phys);
-                        last_was_wrapped = cols.end >= phys.len() && phys.last_cell_was_wrapped();
-                        let col_span = phys.columns_as_str(cols);
-                        // Only trim trailing whitespace if we are the last line
-                        // in a wrapped sequence
-                        if idx == last_idx {
-                            s.push_str(col_span.trim_end());
-                        } else {
-                            s.push_str(&col_span);
-                        }
-                    }
-                }
-            }
-        }
-
-        s
+        let selection = *self.selection(pane.pane_id());
+        let Some(range) = selection.range.map(|range| range.normalize()) else {
+            return String::new();
+        };
+        let lines = pane.get_logical_lines(range.rows());
+        text_from_selection(&range, selection.rectangular, &lines)
     }
 
     pub fn clear_selection(&mut self, pane: &Arc<dyn Pane>) {
@@ -252,9 +188,81 @@ impl super::TermWindow {
     }
 }
 
+/// `sel` must be normalized, and `lines` must be the logical lines that
+/// overlap its rows.
+fn lines_from_selection(
+    sel: &SelectionRange,
+    rectangular: bool,
+    lines: &[LogicalLine],
+) -> Vec<Line> {
+    let mut result = vec![];
+    let mut last_was_wrapped = false;
+    let first_row = sel.rows().start;
+    let last_row = sel.rows().end;
+
+    for line in lines {
+        if result.is_empty() || !last_was_wrapped {
+            result.push(Line::with_width(0, line.physical_lines[0].current_seqno()));
+        }
+        let last_idx = line.physical_lines.len().saturating_sub(1);
+        for (idx, phys) in line.physical_lines.iter().enumerate() {
+            let this_row = line.first_row + idx as StableRowIndex;
+            if this_row >= first_row && this_row < last_row {
+                let cols = sel.cols_for_row(this_row, rectangular, phys);
+                last_was_wrapped = cols.end >= phys.len() && phys.last_cell_was_wrapped();
+                let mut col_span = phys.columns_as_line(cols);
+                let seqno = col_span.current_seqno();
+                // Only trim trailing whitespace if we are the last line
+                // in a wrapped sequence
+                if idx == last_idx {
+                    col_span.prune_trailing_blanks(seqno);
+                }
+
+                result
+                    .last_mut()
+                    .map(|line| line.append_line(col_span, seqno));
+            }
+        }
+    }
+    result
+}
+
+/// `sel` must be normalized, and `lines` must be the logical lines that
+/// overlap its rows.
+fn text_from_selection(sel: &SelectionRange, rectangular: bool, lines: &[LogicalLine]) -> String {
+    let mut s = String::new();
+    let mut last_was_wrapped = false;
+    let first_row = sel.rows().start;
+    let last_row = sel.rows().end;
+
+    for line in lines {
+        if !s.is_empty() && !last_was_wrapped {
+            s.push('\n');
+        }
+        let last_idx = line.physical_lines.len().saturating_sub(1);
+        for (idx, phys) in line.physical_lines.iter().enumerate() {
+            let this_row = line.first_row + idx as StableRowIndex;
+            if this_row >= first_row && this_row < last_row {
+                let cols = sel.cols_for_row(this_row, rectangular, phys);
+                last_was_wrapped = cols.end >= phys.len() && phys.last_cell_was_wrapped();
+                let col_span = phys.columns_as_str(cols);
+                // Only trim trailing whitespace if we are the last line
+                // in a wrapped sequence
+                if idx == last_idx {
+                    s.push_str(col_span.trim_end());
+                } else {
+                    s.push_str(&col_span);
+                }
+            }
+        }
+    }
+    s
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
+    use termwiz::surface::SEQ_ZERO;
 
     fn point(line: &Line, pixel: usize, mode: SelectionMode) -> SelectionCoordinate {
         const WIDTH: usize = 10;
@@ -270,6 +278,20 @@ mod test {
             columns: line.cell_at_column(column).unwrap().columns(),
         };
         SelectionCoordinate::x_y(position.selection_column(mode, WIDTH as isize), 0)
+    }
+
+    /// Build a logical line in the same way that a pane does
+    fn wrapped_line(rows: &[&str]) -> LogicalLine {
+        let mut physical_lines: Vec<Line> = rows.iter().map(|&s| s.into()).collect();
+        let last = physical_lines.len() - 1;
+        for line in &mut physical_lines[..last] {
+            line.set_last_cell_was_wrapped(true, SEQ_ZERO);
+        }
+        LogicalLine {
+            physical_lines,
+            logical: rows.concat().as_str().into(),
+            first_row: 0,
+        }
     }
 
     #[test]
@@ -298,7 +320,7 @@ mod test {
     #[test]
     fn double_click_targets_the_word_on_both_halves() {
         let line: Line = "我的文档 next".into();
-        let logical = mux::pane::LogicalLine {
+        let logical = LogicalLine {
             physical_lines: vec![line.clone()],
             logical: line.clone(),
             first_row: 0,
@@ -314,11 +336,7 @@ mod test {
 
     #[test]
     fn word_across_wrapped_rows() {
-        let line = mux::pane::LogicalLine {
-            physical_lines: vec!["a 日".into(), "本語 b".into()],
-            logical: "a 日本語 b".into(),
-            first_row: 0,
-        };
+        let line = wrapped_line(&["a 日", "本語 b"]);
         let cursor = point(&line.physical_lines[0], 39, SelectionMode::Word);
         let selection = SelectionRange::word_on_line(cursor, &line, " ");
         assert_eq!(
@@ -361,5 +379,102 @@ mod test {
         assert_eq!(wide.columns_as_line(cols).as_str(), "日👩‍💻");
         assert_eq!(selection.cols_for_row(2, true, &ascii), 2..4);
         assert_eq!(selection.cols_for_row(3, true, &wide), 0..0);
+    }
+    #[test]
+    fn copy_across_wrapped_wide_graphemes() {
+        let lines = [
+            wrapped_line(&["a日", "本b"]),
+            LogicalLine {
+                first_row: 2,
+                ..wrapped_line(&["語"])
+            },
+        ];
+        let copy = |lines: &[LogicalLine], start, end| {
+            let range = SelectionRange { start, end };
+            let text = text_from_selection(&range, false, lines);
+            let as_lines: Vec<String> = lines_from_selection(&range, false, lines)
+                .iter()
+                .map(|line| line.as_str().to_string())
+                .collect();
+            (text, as_lines)
+        };
+        let at = SelectionCoordinate::x_y;
+
+        // No newline where the line wrapped, but one after it ends
+        assert_eq!(
+            copy(&lines, at(0, 0), at(1, 2)),
+            (
+                "a日本b\n語".to_string(),
+                vec!["a日本b".to_string(), "語".to_string()]
+            )
+        );
+        // Starting and ending in the middle of wide graphemes
+        assert_eq!(
+            copy(&lines[..1], at(2, 0), at(0, 1)),
+            ("日本".to_string(), vec!["日本".to_string()])
+        );
+    }
+
+    #[test]
+    fn copy_joins_logical_lines_that_are_still_wrapped() {
+        // Very long lines are split into multiple logical lines
+        let mut first = wrapped_line(&["a日"]);
+        first.physical_lines[0].set_last_cell_was_wrapped(true, SEQ_ZERO);
+        let second = LogicalLine {
+            first_row: 1,
+            ..wrapped_line(&["本b"])
+        };
+        let lines = [first, second];
+        let range = SelectionRange {
+            start: SelectionCoordinate::x_y(0, 0),
+            end: SelectionCoordinate::x_y(2, 1),
+        };
+        assert_eq!(text_from_selection(&range, false, &lines), "a日本b");
+        let copied = lines_from_selection(&range, false, &lines);
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].as_str(), "a日本b");
+    }
+
+    #[test]
+    fn double_click_on_separator_selects_only_that_grapheme() {
+        let line = wrapped_line(&["、日本、語"]);
+        let phys = &line.physical_lines[0];
+        for (pixels, expected) in [(0..20, 0..2), (60..80, 6..8)] {
+            for pixel in pixels {
+                let cursor = point(phys, pixel, SelectionMode::Word);
+                let selection = SelectionRange::word_on_line(cursor, &line, "、");
+                assert_eq!(selection.cols_for_row(0, false, phys), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn drag_outside_of_the_text() {
+        let line: Line = "日本".into();
+        let boundary = |column: usize, x_pixel_offset, columns| {
+            let position = MousePosition {
+                click: ClickPosition {
+                    column,
+                    row: 0,
+                    x_pixel_offset,
+                    y_pixel_offset: 0,
+                },
+                stable_row: 0,
+                columns,
+            };
+            SelectionCoordinate::x_y(position.selection_column(SelectionMode::Cell, 10), 0)
+        };
+        // Left of the first column, in the window padding or another pane
+        let left = boundary(0, -25, 0..2);
+        // In the blank area following the text
+        let right = boundary(6, 7, 6..7);
+        assert_eq!(left.x, 0);
+        assert_eq!(right.x, 7);
+        for (start, end) in [(left, right), (right, left)] {
+            let selection = SelectionRange::between_boundaries(start, end, false).unwrap();
+            let cols = selection.cols_for_row(0, false, &line);
+            assert_eq!(cols, 0..7);
+            assert_eq!(line.columns_as_str(cols), "日本");
+        }
     }
 }
