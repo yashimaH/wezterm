@@ -27,6 +27,7 @@ use wezterm_escape_parser::osc::{
 use wezterm_escape_parser::{
     Action, ControlCode, DeviceControlMode, Esc, EscCode, OperatingSystemCommand, CSI,
 };
+use wezterm_surface::SequenceNo;
 
 /// A helper struct for implementing `vtparse::VTActor` while compartmentalizing
 /// the terminal state and the embedding/host terminal interface
@@ -114,6 +115,83 @@ impl<'a> Performer<'a> {
         }
     }
 
+    /// Implicitly move the cursor to the start of the next line, tagging the
+    /// current line as wrapped so that we can correctly reflow it if the
+    /// window is resized.
+    fn wrap_to_next_line(&mut self, seqno: SequenceNo) {
+        let y = self.cursor.y;
+        let is_conpty = self.state.enable_conpty_quirks;
+        let screen = self.screen_mut();
+        let y = screen.phys_row(y);
+
+        fn makes_sense_to_wrap(s: &str) -> bool {
+            let len = s.len();
+            match (len, s.chars().next()) {
+                (1, Some(c)) => c.is_alphanumeric() || c.is_ascii_punctuation(),
+                _ => true,
+            }
+        }
+
+        let should_mark_wrapped = !is_conpty
+            || screen
+                .line_mut(y)
+                .visible_cells()
+                .last()
+                .map(|cell| makes_sense_to_wrap(cell.str()))
+                .unwrap_or(false);
+        if should_mark_wrapped {
+            screen.line_mut(y).set_last_cell_was_wrapped(true, seqno);
+        }
+        self.new_line(true);
+    }
+
+    /// A wide grapheme can't be split across lines. If it would cross the
+    /// right edge, move the cursor to a position where it fits.
+    fn make_room_for_wide_grapheme(&mut self, print_width: usize, seqno: SequenceNo) {
+        let x = self.cursor.x;
+        let physical_cols = self.screen().physical_cols;
+        let margins = self.left_and_right_margins.clone();
+        let right_edge = if x < margins.end {
+            margins.end
+        } else {
+            physical_cols
+        };
+        if x + print_width <= right_edge || margins.len() < print_width {
+            // Either it fits, or it wouldn't fit on the next line either
+            return;
+        }
+
+        if !self.dec_auto_wrap {
+            // Keep overwriting the end of the line, as we do for narrow text
+            self.cursor.x = right_edge - print_width;
+            return;
+        }
+
+        let y = self.cursor.y;
+        let screen = self.screen_mut();
+        let phys_row = screen.phys_row(y);
+        let line = screen.line_mut(phys_row);
+        if line.len() > x {
+            // Don't leave stale content in the columns that we're skipping
+            for col in x..right_edge {
+                line.set_cell(col, Cell::blank(), seqno);
+            }
+            if right_edge == physical_cols {
+                // The skipped columns aren't part of the text. Remove them so
+                // that reflowing and copying don't produce a spurious space.
+                line.resize(x, seqno);
+            }
+        }
+
+        if line.len() == x {
+            self.wrap_to_next_line(seqno);
+        } else {
+            // The text on this line doesn't lead up to the grapheme (eg: the
+            // cursor was moved here), so they aren't one logical line.
+            self.new_line(true);
+        }
+    }
+
     fn flush_print(&mut self) {
         if self.print.is_empty() {
             return;
@@ -162,36 +240,10 @@ impl<'a> Performer<'a> {
             }
 
             if self.wrap_next {
-                // Since we're implicitly moving the cursor to the next
-                // line, we need to tag the current position as wrapped
-                // so that we can correctly reflow it if the window is
-                // resized.
-                {
-                    let y = self.cursor.y;
-                    let is_conpty = self.state.enable_conpty_quirks;
-                    let screen = self.screen_mut();
-                    let y = screen.phys_row(y);
-
-                    fn makes_sense_to_wrap(s: &str) -> bool {
-                        let len = s.len();
-                        match (len, s.chars().next()) {
-                            (1, Some(c)) => c.is_alphanumeric() || c.is_ascii_punctuation(),
-                            _ => true,
-                        }
-                    }
-
-                    let should_mark_wrapped = !is_conpty
-                        || screen
-                            .line_mut(y)
-                            .visible_cells()
-                            .last()
-                            .map(|cell| makes_sense_to_wrap(cell.str()))
-                            .unwrap_or(false);
-                    if should_mark_wrapped {
-                        screen.line_mut(y).set_last_cell_was_wrapped(true, seqno);
-                    }
-                }
-                self.new_line(true);
+                self.wrap_to_next_line(seqno);
+            }
+            if print_width > 1 {
+                self.make_room_for_wide_grapheme(print_width, seqno);
             }
 
             let x = self.cursor.x;
