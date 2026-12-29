@@ -2,7 +2,7 @@ use super::*;
 use luahelper::mlua::LuaSerdeExt;
 use luahelper::{dynamic_to_lua_value, from_lua, to_lua};
 use mlua::Value;
-use mux::pane::CachePolicy;
+use mux::pane::{CachePolicy, LogicalLine};
 use std::cmp::Ordering;
 use std::sync::Arc;
 use termwiz::cell::SemanticType;
@@ -23,65 +23,61 @@ impl MuxPane {
         let mux = get_mux()?;
         let pane = self.resolve(&mux)?;
 
-        let mut last_was_wrapped = false;
-        let first_row = zone.start_y;
-        let last_row = zone.end_y;
-
-        fn cols_for_row(zone: &SemanticZone, row: StableRowIndex) -> std::ops::Range<usize> {
-            if row < zone.start_y || row > zone.end_y {
-                0..0
-            } else if zone.start_y == zone.end_y {
-                // A single line zone
-                if zone.start_x <= zone.end_x {
-                    zone.start_x..zone.end_x.saturating_add(1)
-                } else {
-                    zone.end_x..zone.start_x.saturating_add(1)
-                }
-            } else if row == zone.end_y {
-                // last line of multi-line
-                0..zone.end_x.saturating_add(1)
-            } else if row == zone.start_y {
-                // first line of multi-line
-                zone.start_x..usize::MAX
-            } else {
-                // some "middle" line of multi-line
-                0..usize::MAX
-            }
-        }
-
-        let mut s = String::new();
-        for line in pane.get_logical_lines(zone.start_y..zone.end_y + 1) {
-            if !s.is_empty() && !last_was_wrapped {
-                s.push('\n');
-            }
-            let last_idx = line.physical_lines.len().saturating_sub(1);
-            for (idx, phys) in line.physical_lines.iter().enumerate() {
-                let this_row = line.first_row + idx as StableRowIndex;
-                if this_row >= first_row && this_row <= last_row {
-                    let last_phys_idx = phys.len().saturating_sub(1);
-
-                    let cols = cols_for_row(&zone, this_row);
-                    let last_col_idx = cols.end.saturating_sub(1).min(last_phys_idx);
-                    let col_span = phys.columns_as_str(cols);
-                    // Only trim trailing whitespace if we are the last line
-                    // in a wrapped sequence
-                    if idx == last_idx {
-                        s.push_str(col_span.trim_end());
-                    } else {
-                        s.push_str(&col_span);
-                    }
-
-                    last_was_wrapped = last_col_idx == last_phys_idx
-                        && phys
-                            .get_cell(last_col_idx)
-                            .map(|c| c.attrs().wrapped())
-                            .unwrap_or(false);
-                }
-            }
-        }
-
-        Ok(s)
+        let lines = pane.get_logical_lines(zone.start_y..zone.end_y + 1);
+        Ok(text_from_zone(&zone, &lines))
     }
+}
+
+fn text_from_zone(zone: &SemanticZone, lines: &[LogicalLine]) -> String {
+    let mut last_was_wrapped = false;
+    let first_row = zone.start_y;
+    let last_row = zone.end_y;
+
+    fn cols_for_row(zone: &SemanticZone, row: StableRowIndex) -> std::ops::Range<usize> {
+        if row < zone.start_y || row > zone.end_y {
+            0..0
+        } else if zone.start_y == zone.end_y {
+            // A single line zone
+            if zone.start_x <= zone.end_x {
+                zone.start_x..zone.end_x.saturating_add(1)
+            } else {
+                zone.end_x..zone.start_x.saturating_add(1)
+            }
+        } else if row == zone.end_y {
+            // last line of multi-line
+            0..zone.end_x.saturating_add(1)
+        } else if row == zone.start_y {
+            // first line of multi-line
+            zone.start_x..usize::MAX
+        } else {
+            // some "middle" line of multi-line
+            0..usize::MAX
+        }
+    }
+
+    let mut s = String::new();
+    for line in lines {
+        if !s.is_empty() && !last_was_wrapped {
+            s.push('\n');
+        }
+        let last_idx = line.physical_lines.len().saturating_sub(1);
+        for (idx, phys) in line.physical_lines.iter().enumerate() {
+            let this_row = line.first_row + idx as StableRowIndex;
+            if this_row >= first_row && this_row <= last_row {
+                let cols = cols_for_row(zone, this_row);
+                last_was_wrapped = cols.end >= phys.len() && phys.last_cell_was_wrapped();
+                let col_span = phys.columns_as_str(cols);
+                // Only trim trailing whitespace if we are the last line
+                // in a wrapped sequence
+                if idx == last_idx {
+                    s.push_str(col_span.trim_end());
+                } else {
+                    s.push_str(&col_span);
+                }
+            }
+        }
+    }
+    s
 }
 
 impl UserData for MuxPane {
@@ -493,5 +489,44 @@ impl SplitPane {
             .map_err(|e| mlua::Error::external(format!("{:#?}", e)))?;
 
         Ok(MuxPane(pane.pane_id()))
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use termwiz::surface::{Line, SEQ_ZERO};
+
+    #[test]
+    fn zone_text_joins_wrapped_logical_lines() {
+        // Very long lines are split into multiple logical lines that
+        // are still marked as wrapped.
+        for (first, second) in [("ab", "cd"), ("a日", "本b")] {
+            for wrapped in [true, false] {
+                let mut lines: Vec<Line> = vec![first.into(), second.into()];
+                lines[0].set_last_cell_was_wrapped(wrapped, SEQ_ZERO);
+                let zone = SemanticZone {
+                    start_y: 0,
+                    start_x: 0,
+                    end_y: 1,
+                    end_x: lines[1].len() - 1,
+                    semantic_type: SemanticType::Output,
+                };
+                let logical: Vec<LogicalLine> = lines
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, line)| LogicalLine {
+                        physical_lines: vec![line.clone()],
+                        logical: line,
+                        first_row: idx as StableRowIndex,
+                    })
+                    .collect();
+                let separator = if wrapped { "" } else { "\n" };
+                assert_eq!(
+                    text_from_zone(&zone, &logical),
+                    format!("{first}{separator}{second}")
+                );
+            }
+        }
     }
 }
