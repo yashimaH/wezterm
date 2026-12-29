@@ -934,6 +934,96 @@ fn test_resize_cursor_issue_7994() {
 
 /// Test the behavior of wrapped lines when we resize the terminal
 /// wider and then narrower.
+fn resize_cols(term: &mut TestTerm, rows: usize, cols: usize) {
+    term.resize(TerminalSize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+        dpi: 0,
+    });
+}
+
+/// A wide grapheme that doesn't fit in the last column must move to the next
+/// line as a whole, rather than extending the line beyond the terminal width.
+#[test]
+fn wide_grapheme_wraps_when_one_column_remains() {
+    let mut term = TestTerm::new(4, 5, 0);
+    term.print("日本語👩‍💻bc");
+    assert_visible_contents(&term, file!(), line!(), &["日本", "語👩‍💻b", "c", ""]);
+    let lines = term.screen().visible_lines();
+    assert_eq!(lines[0].len(), 4);
+    assert!(lines[0].last_cell_was_wrapped());
+
+    // The skipped column must not turn into a space when reflowing
+    resize_cols(&mut term, 4, 10);
+    assert_visible_contents(&term, file!(), line!(), &["日本語👩‍💻bc", "", "", ""]);
+}
+
+#[test]
+fn wide_grapheme_wrap_clears_stale_cells() {
+    // Narrow content in the skipped column
+    let mut term = TestTerm::new(4, 5, 0);
+    term.print("abcde\r日本語");
+    assert_visible_contents(&term, file!(), line!(), &["日本", "語", "", ""]);
+    resize_cols(&mut term, 4, 10);
+    assert_visible_contents(&term, file!(), line!(), &["日本語", "", "", ""]);
+
+    // The skipped column is the second half of another wide grapheme
+    let mut term = TestTerm::new(4, 5, 0);
+    term.print("a日本");
+    term.cup(4, 0);
+    term.print("語");
+    assert_visible_contents(&term, file!(), line!(), &["a日 ", "語", "", ""]);
+}
+
+#[test]
+fn wide_grapheme_wrap_after_cursor_movement() {
+    // The text doesn't reach the grapheme, so they must not be joined
+    let mut term = TestTerm::new(4, 5, 0);
+    term.print("ab");
+    term.cup(4, 0);
+    term.print("日");
+    assert_visible_contents(&term, file!(), line!(), &["ab", "日", "", ""]);
+    assert!(!term.screen().visible_lines()[0].last_cell_was_wrapped());
+}
+
+#[test]
+fn wide_grapheme_scrolls_when_wrapping_on_the_last_row() {
+    let mut term = TestTerm::new(2, 3, 0);
+    term.print("日本語");
+    assert_visible_contents(&term, file!(), line!(), &["本", "語"]);
+}
+
+#[test]
+fn wide_grapheme_without_auto_wrap() {
+    let mut term = TestTerm::new(2, 5, 0);
+    term.set_auto_wrap(false);
+    term.print("abcd日");
+    assert_visible_contents(&term, file!(), line!(), &["abc日", ""]);
+    assert_eq!(term.screen().visible_lines()[0].len(), 5);
+}
+
+#[test]
+fn wide_grapheme_wraps_at_right_margin() {
+    let mut term = TestTerm::new(3, 8, 0);
+    term.print("abcdefgh");
+    term.set_mode("?69", true);
+    term.set_left_and_right_margins(1, 3);
+    term.cup(1, 0);
+    term.print("日本");
+    // Columns outside of the margins are preserved
+    assert_visible_contents(&term, file!(), line!(), &["a日 efgh", " 本", ""]);
+}
+
+#[test]
+fn wide_grapheme_in_single_column_terminal() {
+    // There is nowhere for it to fit; we just need to make progress
+    let mut term = TestTerm::new(2, 1, 0);
+    term.print("日本");
+    assert_visible_contents(&term, file!(), line!(), &["日", "本"]);
+}
+
 #[test]
 fn test_resize_wrap() {
     const LINES: usize = 8;
