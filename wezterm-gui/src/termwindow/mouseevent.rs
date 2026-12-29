@@ -129,8 +129,15 @@ impl super::TermWindow {
                 // Perform click counting
                 let button = mouse_press_to_tmb(press);
 
+                // Clicking on either half of a wide grapheme counts as
+                // clicking on the same position.
+                let column = if y_pixel_offset >= 0 {
+                    self.grapheme_column_at(x, y)
+                } else {
+                    x
+                };
                 let click_position = ClickPosition {
-                    column: x,
+                    column,
                     row: y,
                     x_pixel_offset,
                     y_pixel_offset,
@@ -230,6 +237,31 @@ impl super::TermWindow {
         if prior_ui_item != ui_item {
             self.update_title_post_status();
         }
+    }
+
+    /// Given window-relative cell coordinates, returns the first column of
+    /// the grapheme at that position, also relative to the window.
+    fn grapheme_column_at(&self, column: usize, row: i64) -> usize {
+        for pos in self.get_panes_to_render() {
+            let rows = pos.top as i64..(pos.top + pos.height) as i64;
+            let cols = pos.left..pos.left + pos.width;
+            if !rows.contains(&row) || !cols.contains(&column) {
+                continue;
+            }
+
+            let top = self
+                .get_viewport(pos.pane.pane_id())
+                .unwrap_or_else(|| pos.pane.get_dimensions().physical_top);
+            let stable_row = top + (row - rows.start) as StableRowIndex;
+            let (first, lines) = pos.pane.get_lines(stable_row..stable_row + 1);
+            return match lines.first() {
+                Some(line) if first == stable_row => {
+                    pos.left + grapheme_start(line, column - pos.left)
+                }
+                _ => column,
+            };
+        }
+        column
     }
 
     pub fn mouse_leave_impl(&mut self, context: &dyn WindowOps) {
@@ -1036,10 +1068,47 @@ impl super::TermWindow {
     }
 }
 
+/// Returns the first column of the grapheme that occupies `column`
+fn grapheme_start(line: &Line, column: usize) -> usize {
+    line.cell_at_column(column)
+        .map_or(column, |cell| cell.columns().start)
+}
+
 fn mouse_press_to_tmb(press: &MousePress) -> TMB {
     match press {
         MousePress::Left => TMB::Left,
         MousePress::Right => TMB::Right,
         MousePress::Middle => TMB::Middle,
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn click_streak_spans_wide_grapheme() {
+        let line: Line = "a日本".into();
+        let at = |column| ClickPosition {
+            column: grapheme_start(&line, column),
+            row: 0,
+            x_pixel_offset: 0,
+            y_pixel_offset: 0,
+        };
+        let streak = |first, second| {
+            LastMouseClick::new(TMB::Left, at(first))
+                .add(TMB::Left, at(second))
+                .streak
+        };
+
+        // Either half of the same grapheme
+        assert_eq!(streak(1, 2), 2);
+        assert_eq!(streak(2, 1), 2);
+        // Adjacent graphemes
+        assert_eq!(streak(0, 1), 1);
+        assert_eq!(streak(2, 3), 1);
+        // Empty space past the end of the text
+        assert_eq!(streak(7, 7), 2);
+        assert_eq!(streak(7, 8), 1);
     }
 }
