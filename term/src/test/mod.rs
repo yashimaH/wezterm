@@ -944,6 +944,23 @@ fn resize_cols(term: &mut TestTerm, rows: usize, cols: usize) {
     });
 }
 
+/// The wrapped state must survive when a wide grapheme ends the line,
+/// regardless of how the line is stored.
+#[test]
+fn reflow_line_ending_with_wide_grapheme() {
+    // Overwriting existing text switches the line away from clustered storage
+    for prefix in ["", "abcd\r"] {
+        let mut term = TestTerm::new(4, 4, 0);
+        term.print(prefix);
+        term.print("ab日本語");
+        assert_visible_contents(&term, file!(), line!(), &["ab日", "本語", "", ""]);
+        resize_cols(&mut term, 4, 10);
+        assert_visible_contents(&term, file!(), line!(), &["ab日本語", "", "", ""]);
+        resize_cols(&mut term, 4, 4);
+        assert_visible_contents(&term, file!(), line!(), &["ab日", "本語", "", ""]);
+    }
+}
+
 /// A wide grapheme that doesn't fit in the last column must move to the next
 /// line as a whole, rather than extending the line beyond the terminal width.
 #[test]
