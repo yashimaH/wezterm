@@ -140,38 +140,18 @@ impl Screen {
                 continue;
             }
 
-            if let Some(x) = logical_cursor_x.take() {
-                let num_lines = x / physical_cols;
-                let last_x = x - (num_lines * physical_cols);
-                adjusted_cursor = (last_x, rewrapped.len() + num_lines);
-
-                // Special case: if the cursor lands in column zero, we'll
-                // lose track of its logical association with the wrapped
-                // line and it won't resize with the line correctly.
-                // Put it back on the prior line. The cursor is now
-                // technically outside of the viewport width.
-                if x > 0 && adjusted_cursor.0 == 0 && adjusted_cursor.1 > 0 {
-                    if physical_cols < self.physical_cols {
-                        // getting smaller: preserve its original position
-                        // on the prior line
-                        adjusted_cursor.0 = cursor_x;
-                    } else {
-                        // getting larger; we were most likely in column 1
-                        // or somewhere close. Jump to the end of the
-                        // prior line.
-                        adjusted_cursor.0 = physical_cols;
-                    }
-                    adjusted_cursor.1 -= 1;
-                }
-            }
-
-            if line.len() <= physical_cols {
-                rewrapped.push_back(line);
+            let lines = if line.len() <= physical_cols {
+                vec![line]
             } else {
-                for line in line.wrap(physical_cols, seqno) {
-                    rewrapped.push_back(line);
-                }
+                line.wrap(physical_cols, seqno)
+            };
+
+            if let Some(x) = logical_cursor_x.take() {
+                let (x, y) = rewrapped_cursor_position(x, &lines, physical_cols);
+                adjusted_cursor = (x, rewrapped.len() + y);
             }
+
+            rewrapped.extend(lines);
         }
         self.lines = rewrapped;
 
@@ -1153,4 +1133,31 @@ fn phys_intersection(r1: &Range<PhysRowIndex>, r2: &Range<PhysRowIndex>) -> Rang
     } else {
         0..0
     }
+}
+
+/// Given a column in a logical line, and the physical lines that it was
+/// wrapped to, returns the column and the index of the physical line.
+fn rewrapped_cursor_position(mut x: usize, lines: &[Line], physical_cols: usize) -> (usize, usize) {
+    // A line is shorter than the screen width when a wide grapheme didn't fit
+    // at the end of it, so the position can't be computed from the width alone.
+    let last = lines.len() - 1;
+    for (y, line) in lines[..last].iter().enumerate() {
+        if x < line.len() {
+            return (x, y);
+        }
+        x -= line.len();
+    }
+
+    // The cursor may be beyond the end of the text
+    let y = last + x / physical_cols;
+    let x = x % physical_cols;
+    if x == 0 && y > last {
+        // There is no text at the start of the next line, so if we moved the
+        // cursor there we'd lose track of its logical association with the
+        // wrapped line and it won't resize with the line correctly.
+        // Keep it on the prior line. The cursor is now technically outside
+        // of the viewport width.
+        return (physical_cols, y - 1);
+    }
+    (x, y)
 }
