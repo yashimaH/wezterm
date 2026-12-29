@@ -961,6 +961,68 @@ fn reflow_line_ending_with_wide_grapheme() {
     }
 }
 
+/// The cursor must stay on the same grapheme when reflowing, including when
+/// lines are shorter than the terminal because a wide grapheme didn't fit.
+#[test]
+fn reflow_keeps_cursor_on_grapheme() {
+    const WIDE: usize = 14;
+    for text in ["abcdefghijk", "日本語文字", "a日本b語c文字"] {
+        let line: Line = text.into();
+        for narrow in 2..WIDE {
+            for cell in line.visible_cells() {
+                let x = cell.cell_index();
+                let mut term = TestTerm::new(12, WIDE, 0);
+                term.print("first\r\n");
+                term.print(text);
+                term.cup(x as isize, 1);
+
+                resize_cols(&mut term, 12, narrow);
+                let cursor = term.cursor_pos();
+                let lines = term.screen().visible_lines();
+                assert_eq!(
+                    lines[cursor.y as usize]
+                        .get_cell(cursor.x)
+                        .map(|c| c.str().to_string()),
+                    Some(cell.str().to_string()),
+                    "{text} at {x} with {narrow} columns: {cursor:?}"
+                );
+
+                resize_cols(&mut term, 12, WIDE);
+                term.assert_cursor_pos(x, 1, Some(text), None);
+            }
+        }
+    }
+}
+
+/// The cursor must remain associated with the end of the text
+#[test]
+fn reflow_keeps_cursor_after_text() {
+    // (text, narrow width, position after narrowing)
+    for (text, narrow, expect) in [
+        ("日本語文字", 5, (2, 2)),
+        // There's a free column that is too narrow for a wide grapheme
+        ("日本語文", 5, (4, 1)),
+        // The last line is full; the cursor stays just outside of it
+        ("日本語文", 4, (4, 1)),
+        ("abcdefgh", 4, (4, 1)),
+    ] {
+        let mut term = TestTerm::new(6, 14, 0);
+        term.print(text);
+        let before = term.cursor_pos();
+
+        resize_cols(&mut term, 6, narrow);
+        term.assert_cursor_pos(expect.0, expect.1, Some(text), None);
+
+        resize_cols(&mut term, 6, 14);
+        term.assert_cursor_pos(before.x, before.y, Some(text), None);
+        term.print("!");
+        assert_eq!(
+            term.screen().visible_lines()[0].as_str(),
+            format!("{text}!")
+        );
+    }
+}
+
 /// A wide grapheme that doesn't fit in the last column must move to the next
 /// line as a whole, rather than extending the line beyond the terminal width.
 #[test]
