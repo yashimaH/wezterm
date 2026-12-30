@@ -531,6 +531,7 @@ impl crate::TermWindow {
                     let expires = self.term_window.has_animation.borrow().as_ref().cloned();
                     self.term_window.update_next_frame_time(next_due);
 
+                    buf.shrink_to_fit();
                     buf.apply_to(self.layers)
                         .context("HeapQuadAllocator::apply_to")?;
 
