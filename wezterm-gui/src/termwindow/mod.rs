@@ -147,6 +147,39 @@ fn pane_output_coalesces_until_dispatch() {
     assert!(pending.take().is_empty());
 }
 
+/// Output can arrive on several threads while the GUI thread is draining the
+/// set. Every ID must be delivered by a dispatch that enqueue asked for.
+#[test]
+fn pane_output_is_not_lost_when_racing_with_dispatch() {
+    const PANES: usize = 4;
+    const ROUNDS: usize = 5_000;
+    let pending = PendingPaneOutput::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut last_seen = HashSet::new();
+    std::thread::scope(|scope| {
+        for pane in 0..PANES {
+            let tx = tx.clone();
+            let pending = &pending;
+            scope.spawn(move || {
+                for round in 0..ROUNDS {
+                    if pending.enqueue(round * PANES + pane) {
+                        tx.send(()).unwrap();
+                    }
+                }
+            });
+        }
+        drop(tx);
+        // Ends once all of the senders are done and each request was handled
+        for () in rx {
+            let batch = pending.take();
+            assert!(!batch.is_empty());
+            last_seen.extend(batch);
+        }
+    });
+    assert_eq!(last_seen.len(), PANES * ROUNDS);
+    assert!(pending.take().is_empty());
+}
+
 /// Type used together with Window::notify to do something in the
 /// context of the window-specific event loop
 pub enum TermWindowNotif {
