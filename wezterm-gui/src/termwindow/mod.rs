@@ -56,7 +56,7 @@ use mux_lua::MuxPane;
 use smol::channel::Sender;
 use smol::Timer;
 use std::cell::{RefCell, RefMut};
-use std::collections::{HashMap, LinkedList};
+use std::collections::{HashMap, HashSet, LinkedList};
 use std::ops::Add;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -113,6 +113,38 @@ pub fn get_window_class() -> String {
 pub enum MouseCapture {
     UI,
     TerminalPane(PaneId),
+}
+
+// Per GUI subscription. Other mux clients still receive every PaneOutput.
+#[derive(Default)]
+struct PendingPaneOutput(Mutex<HashSet<PaneId>>);
+
+impl PendingPaneOutput {
+    fn enqueue(&self, id: PaneId) -> bool {
+        let mut pending = self.0.lock().unwrap();
+        let schedule = pending.is_empty();
+        pending.insert(id);
+        schedule
+    }
+
+    fn take(&self) -> HashSet<PaneId> {
+        // Reset before checking visibility so output arriving during a repaint
+        // schedules a new notification. Never hold this lock across mux calls.
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+#[test]
+fn pane_output_coalesces_until_dispatch() {
+    let pending = PendingPaneOutput::default();
+    assert!(pending.enqueue(1));
+    assert!(!pending.enqueue(1));
+    assert!(!pending.enqueue(2));
+    let first = pending.take();
+    assert!(pending.enqueue(2));
+    assert_eq!(first, HashSet::from([1, 2]));
+    assert_eq!(pending.take(), HashSet::from([2]));
+    assert!(pending.take().is_empty());
 }
 
 /// Type used together with Window::notify to do something in the
@@ -1289,9 +1321,6 @@ impl TermWindow {
                         }
                     }
                 }
-                MuxNotification::PaneOutput(pane_id) => {
-                    self.mux_pane_output_event(pane_id);
-                }
                 MuxNotification::WindowInvalidated(_) => {
                     window.invalidate();
                     self.update_title_post_status();
@@ -1316,7 +1345,10 @@ impl TermWindow {
                 MuxNotification::TabTitleChanged { .. } => {
                     self.update_title_post_status();
                 }
-                MuxNotification::PaneAdded(_)
+                // PaneOutput is coalesced in subscribe_to_pane_updates and
+                // doesn't get here.
+                MuxNotification::PaneOutput(_)
+                | MuxNotification::PaneAdded(_)
                 | MuxNotification::WorkspaceRenamed { .. }
                 | MuxNotification::PaneRemoved(_)
                 | MuxNotification::WindowWorkspaceChanged(_)
@@ -1473,8 +1505,7 @@ impl TermWindow {
                     | Alert::Bell,
             }
             | MuxNotification::PaneFocused(pane_id)
-            | MuxNotification::PaneRemoved(pane_id)
-            | MuxNotification::PaneOutput(pane_id) => {
+            | MuxNotification::PaneRemoved(pane_id) => {
                 // Check window validity and propagate to the window event handler
                 // that will do the full pane visibility check.
                 let mux = Mux::get();
@@ -1528,7 +1559,9 @@ impl TermWindow {
             | MuxNotification::ActiveWorkspaceChanged(_)
             | MuxNotification::WorkspaceRenamed { .. }
             | MuxNotification::Empty
-            | MuxNotification::WindowWorkspaceChanged(_) => return true,
+            | MuxNotification::WindowWorkspaceChanged(_)
+            // Coalesced by subscribe_to_pane_updates before reaching here.
+            | MuxNotification::PaneOutput(_) => return true,
             MuxNotification::Alert {
                 alert: Alert::PaletteChanged { .. },
                 ..
@@ -1547,10 +1580,34 @@ impl TermWindow {
         let mux_window_id = Arc::clone(&self.mux_window_id_for_subscriptions);
         let mux = Mux::get();
         let dead = Arc::clone(&self.mux_subscription_dead);
+        let output = Arc::new(PendingPaneOutput::default());
         mux.subscribe(move |n| {
             if dead.load(Ordering::Relaxed) {
                 // Unsubscribe this handler from the mux
                 return false;
+            }
+            if let MuxNotification::PaneOutput(id) = n {
+                metrics::histogram!("mux.pane_output_event.rate").record(1.);
+                if output.enqueue(id) {
+                    let output = Arc::clone(&output);
+                    let window = window.clone();
+                    let dead = Arc::clone(&dead);
+                    promise::spawn::spawn_into_main_thread(async move {
+                        if dead.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
+                            let panes = output.take();
+                            if panes.into_iter().any(|id| tw.is_pane_visible(id)) {
+                                if let Some(win) = &tw.window {
+                                    win.invalidate();
+                                }
+                            }
+                        })));
+                    })
+                    .detach();
+                }
+                return true;
             }
             let mux_window_id = *mux_window_id.lock().unwrap();
             let window = window.clone();
