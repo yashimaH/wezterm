@@ -106,7 +106,9 @@ impl Screen {
         cursor_y: PhysRowIndex,
         seqno: SequenceNo,
     ) -> (usize, PhysRowIndex) {
-        let mut rewrapped = VecDeque::new();
+        // Most rows retain their width. Avoid repeatedly growing and copying
+        // the scrollback while moving those rows into the new buffer.
+        let mut rewrapped = VecDeque::with_capacity(self.lines.len());
         let mut logical_line: Option<Line> = None;
         let mut logical_cursor_x: Option<usize> = None;
         let mut adjusted_cursor = (cursor_x, cursor_y);

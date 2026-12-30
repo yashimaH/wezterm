@@ -104,9 +104,13 @@ impl Line {
     /// The line will automatically switch to cell storage when necessary
     /// to apply edits.
     pub fn new(seqno: SequenceNo) -> Self {
+        Self::from_clustered(ClusteredLine::new(), seqno)
+    }
+
+    fn from_clustered(cells: ClusteredLine, seqno: SequenceNo) -> Self {
         Self {
             bits: LineBits::NONE,
-            cells: CellStorage::C(ClusteredLine::new()),
+            cells: CellStorage::C(cells),
             seqno,
             zones: vec![],
             #[cfg(feature = "appdata")]
@@ -212,6 +216,18 @@ impl Line {
     /// Wrap the line so that it fits within the provided width.
     /// Returns the list of resultant line(s)
     pub fn wrap(self, width: usize, seqno: SequenceNo) -> Vec<Self> {
+        if let CellStorage::C(cl) = &self.cells {
+            let mut rows = Vec::with_capacity(cl.len() / width.max(1) + 1);
+            if cl.wrap_rows(width, |cells, hyperlink| {
+                let mut row = Self::from_clustered(cells, seqno);
+                if hyperlink {
+                    row.bits |= LineBits::HAS_HYPERLINK;
+                }
+                rows.push(row);
+            }) {
+                return rows;
+            }
+        }
         let mut cells: Vec<CellRef> = self.visible_cells().collect();
         if let Some(end_idx) = cells.iter().rposition(|c| c.str() != " ") {
             cells.truncate(end_idx + 1);
@@ -1086,6 +1102,11 @@ impl Line {
     /// Return true if the last cell in the line has the wrapped attribute,
     /// indicating that the following line is logically a part of this one.
     pub fn last_cell_was_wrapped(&self) -> bool {
+        if let CellStorage::C(cl) = &self.cells {
+            // The final attribute run includes the last visible cell,
+            // even when that cell is double width.
+            return cl.last_cell_was_wrapped();
+        }
         self.visible_cells()
             .last()
             .map(|c| c.attrs().wrapped())
@@ -1128,7 +1149,7 @@ impl Line {
             }
             CellStorage::C(cl) => {
                 for cell in other.visible_cells() {
-                    cl.append(cell.as_cell());
+                    cl.append_grapheme(cell.str(), cell.width(), cell.attrs().clone());
                 }
             }
         }
