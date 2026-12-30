@@ -89,7 +89,7 @@ impl ClusteredLine {
     }
 
     pub fn to_cell_vec(&self) -> Vec<Cell> {
-        let mut cells = vec![];
+        let mut cells = Vec::with_capacity(self.len());
 
         for c in self.iter() {
             cells.push(c.as_cell());
@@ -103,38 +103,39 @@ impl ClusteredLine {
 
     pub fn from_cell_vec<'a>(hint: usize, iter: impl Iterator<Item = CellRef<'a>>) -> Self {
         let mut last_cluster: Option<Cluster> = None;
-        let mut is_double_wide = FixedBitSet::with_capacity(hint);
-        let mut text = String::new();
-        let mut clusters = vec![];
-        let mut any_double = false;
+        let mut is_double_wide = None;
+        let mut text = String::with_capacity(hint);
+        let mut clusters = Vec::with_capacity(hint.min(1));
         let mut len = 0;
         let mut last_cell_width = None;
 
         for cell in iter {
-            len += cell.width();
-            last_cell_width = NonZeroU8::new(1);
+            let width = cell.width();
+            len += width;
+            last_cell_width = NonZeroU8::new(width as u8);
 
-            if cell.width() > 1 {
-                any_double = true;
-                is_double_wide.set(cell.cell_index(), true);
+            if width > 1 {
+                is_double_wide
+                    .get_or_insert_with(|| Box::new(FixedBitSet::with_capacity(hint)))
+                    .set(cell.cell_index(), true);
             }
 
             text.push_str(cell.str());
 
             last_cluster = match last_cluster.take() {
                 None => Some(Cluster {
-                    cell_width: cell.width() as u16,
+                    cell_width: width as u16,
                     attrs: cell.attrs().clone(),
                 }),
                 Some(cluster) if cluster.attrs != *cell.attrs() => {
                     clusters.push(cluster);
                     Some(Cluster {
-                        cell_width: cell.width() as u16,
+                        cell_width: width as u16,
                         attrs: cell.attrs().clone(),
                     })
                 }
                 Some(mut cluster) => {
-                    cluster.cell_width += cell.width() as u16;
+                    cluster.cell_width += width as u16;
                     Some(cluster)
                 }
             };
@@ -146,11 +147,7 @@ impl ClusteredLine {
 
         Self {
             text,
-            is_double_wide: if any_double {
-                Some(Box::new(is_double_wide))
-            } else {
-                None
-            },
+            is_double_wide,
             clusters,
             len: len.try_into().unwrap(),
             last_cell_width,
@@ -159,6 +156,126 @@ impl ClusteredLine {
 
     pub fn len(&self) -> usize {
         self.len as usize
+    }
+
+    /// Split the text and its attribute runs without rebuilding every cell.
+    /// Report false for representations that require the general cell path.
+    pub fn wrap_rows(&self, width: usize, mut emit: impl FnMut(Self, bool)) -> bool {
+        let ascii = self.text.is_ascii();
+        if width == 0
+            || self.text.is_empty()
+            || self.text.contains('\r')
+            || (ascii && (self.is_double_wide.is_some() || self.text.len() != self.len()))
+            || (!ascii && self.text.ends_with(' '))
+        {
+            return false;
+        }
+        // The general path trims trailing space cells but keeps all-blank lines.
+        let text = self.text.trim_end_matches(' ');
+        if text.is_empty() {
+            return false;
+        }
+
+        let mut graphemes = Graphemes::new(text).peekable();
+        let mut runs = self.clusters.iter();
+        let mut run = runs.next();
+        let mut used = 0;
+        let mut offset = 0;
+        let mut column = 0;
+        while offset < text.len() {
+            let start = offset;
+            let mut wide = None;
+            let mut len = 0;
+            let mut last_width = 1;
+            if ascii {
+                len = width.min(text.len() - start);
+                offset += len;
+            } else {
+                // Grapheme boundaries and terminal column widths are distinct.
+                // Keep a wide grapheme intact even in a one-column terminal.
+                while let Some(g) = graphemes.peek() {
+                    let w = if self.is_double_wide(column + len) {
+                        2
+                    } else {
+                        1
+                    };
+                    if len != 0 && len + w > width {
+                        break;
+                    }
+                    if w == 2 {
+                        wide.get_or_insert_with(|| {
+                            Box::new(FixedBitSet::with_capacity(width.min(self.len())))
+                        })
+                        .set(len, true);
+                    }
+                    last_width = w;
+                    len += w;
+                    offset += g.len();
+                    graphemes.next();
+                }
+                if len == 0 {
+                    return false;
+                }
+            }
+            let mut clusters: Vec<Cluster> = Vec::with_capacity(1);
+            let mut remaining = len;
+            let mut hyperlink = false;
+            while remaining != 0 {
+                let Some(current) = run else { return false };
+                let total = current.cell_width as usize;
+                if used >= total {
+                    return false;
+                }
+                let take = remaining.min(total - used);
+                hyperlink |= current.attrs.hyperlink().is_some();
+                // Clearing a wrap marker leaves a separate run at the old
+                // break. Coalesce it when copying, respecting the u16 limit.
+                let width = take as u16;
+                match clusters.last_mut() {
+                    Some(last)
+                        if last.attrs == current.attrs && last.cell_width <= u16::MAX - width =>
+                    {
+                        last.cell_width += width;
+                    }
+                    _ => clusters.push(Cluster {
+                        cell_width: width,
+                        attrs: current.attrs.clone(),
+                    }),
+                }
+                used += take;
+                remaining -= take;
+                if used == total {
+                    run = runs.next();
+                    used = 0;
+                }
+            }
+            column += len;
+            let mut row = Self {
+                text: String::from(&text[start..offset]),
+                clusters,
+                is_double_wide: wide,
+                len: len as u32,
+                last_cell_width: NonZeroU8::new(last_width as u8),
+            };
+            if offset < text.len() {
+                row.set_last_cell_was_wrapped(true);
+            }
+            emit(row, hyperlink);
+        }
+        column == self.len() - (self.text.len() - text.len())
+    }
+
+    pub fn last_cell_was_wrapped(&self) -> bool {
+        self.clusters.last().is_some_and(|c| c.attrs.wrapped())
+    }
+
+    fn push_cluster(&mut self, cluster: Cluster) {
+        // Most log lines have one attribute run. Reserve only its slot
+        // and leave the cluster vector unallocated until the first append.
+        if self.clusters.is_empty() {
+            self.clusters.reserve_exact(1);
+        }
+        self.clusters.push(cluster);
     }
 
     fn is_double_wide(&self, cell_index: usize) -> bool {
@@ -198,7 +315,7 @@ impl ClusteredLine {
         };
         let new_cell_index = self.len as usize;
         if new_cluster {
-            self.clusters.push(Cluster { attrs, cell_width });
+            self.push_cluster(Cluster { attrs, cell_width });
         } else if let Some(cluster) = self.clusters.last_mut() {
             cluster.cell_width += cell_width;
         }
@@ -240,7 +357,7 @@ impl ClusteredLine {
         };
         let new_cell_index = self.len as usize;
         if new_cluster {
-            self.clusters.push(Cluster {
+            self.push_cluster(Cluster {
                 attrs: (*cell.attrs()).clone(),
                 cell_width,
             });
@@ -372,6 +489,65 @@ impl<'a> Iterator for ClusterLineCellIter<'a> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn widening_a_wrapped_line_does_not_preserve_old_breaks() {
+        let text = "x".repeat(180);
+        let mut line = ClusteredLine::new();
+        for _ in 0..text.len() {
+            line.append_grapheme("x", 1, CellAttributes::blank());
+        }
+
+        for width in 80..=120 {
+            let mut rows = vec![];
+            assert!(line.wrap_rows(width, |row, _| rows.push(row)));
+            // Only the last cell of a wrapped row has different attributes.
+            assert_eq!(rows[0].clusters.len(), 2, "width = {}", width);
+            assert!(rows[0].last_cell_was_wrapped());
+
+            // Mirror Screen::rewrap_lines: keep the first row and append
+            // the other rows after removing the old wrap markers.
+            let mut rows = rows.into_iter();
+            line = rows.next().unwrap();
+            line.set_last_cell_was_wrapped(false);
+            for mut row in rows {
+                if row.last_cell_was_wrapped() {
+                    row.set_last_cell_was_wrapped(false);
+                }
+                for cell in row.iter() {
+                    line.append_grapheme(cell.str(), cell.width(), cell.attrs().clone());
+                }
+            }
+            assert_eq!(line.text, text);
+        }
+    }
+
+    #[test]
+    fn wrapping_keeps_runs_that_cannot_be_merged() {
+        let mut line = ClusteredLine::new();
+        for _ in 0..=u16::MAX {
+            line.append_grapheme("x", 1, CellAttributes::blank());
+        }
+        assert!(line.wrap_rows(line.len(), |row, _| {
+            assert_eq!(row.clusters.len(), 2);
+            assert_eq!(row.clusters[0].cell_width, u16::MAX);
+            assert_eq!(row.clusters[1].cell_width, 1);
+        }));
+    }
+
+    #[test]
+    fn single_run_storage() {
+        let mut line = ClusteredLine::new();
+        assert_eq!(line.clusters.capacity(), 0);
+        for ch in "plain text".chars() {
+            line.append(Cell::new(ch, CellAttributes::blank()));
+        }
+        assert_eq!(line.clusters.capacity(), 1);
+        assert!(line.is_double_wide.is_none());
+        line.append_grapheme("日", 2, CellAttributes::blank());
+        assert_eq!(line.clusters.len(), 1);
+        assert!(line.is_double_wide(10));
+    }
 
     #[test]
     #[cfg(target_pointer_width = "64")]
