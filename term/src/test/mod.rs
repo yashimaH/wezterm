@@ -1431,3 +1431,62 @@ fn progress_cleared_on_full_reset() {
         "reset should report cleared progress, got {alerts:?}"
     );
 }
+
+/// Join the wrapped rows, and describe each cell, so that the same content
+/// compares equal regardless of the width of the terminal. Trailing blanks
+/// are ignored because rewrapping trims them.
+fn logical_lines(term: &TestTerm) -> Vec<Vec<(String, usize, CellAttributes)>> {
+    let mut lines = vec![];
+    let mut current = vec![];
+    for row in term.screen().all_lines() {
+        for cell in row.visible_cells() {
+            let mut attrs = cell.attrs().clone();
+            attrs.set_wrapped(false);
+            current.push((cell.str().to_string(), cell.width(), attrs));
+        }
+        if !row.last_cell_was_wrapped() {
+            while current.last().map(|(s, ..)| s == " ").unwrap_or(false) {
+                current.pop();
+            }
+            lines.push(std::mem::take(&mut current));
+        }
+    }
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    lines
+}
+
+/// Repeatedly rewrapping the scrollback must neither lose nor restyle text.
+#[test]
+fn resizing_preserves_scrollback_content() {
+    let mut term = TestTerm::new(4, 20, 1000);
+    let link = Arc::new(Hyperlink::new("https://example.com/"));
+    for _ in 0..2 {
+        term.print("short\r\n\r\n");
+        term.print(format!("{}\r\n", "0123456789".repeat(5)));
+        term.print("\x1b[31mred red red \x1b[1;32mgreen and bold\x1b[0m plain\r\n");
+        term.print(format!("a{}\r\n", "日本語".repeat(7)));
+        term.print(format!("{}\r\n", "e\u{301}x".repeat(15)));
+        term.hyperlink(&link);
+        term.print("a link that is longer than a row");
+        term.hyperlink_off();
+        term.print("\r\n");
+    }
+    let expected = logical_lines(&term);
+    assert_eq!(expected.len(), 2 * 7);
+
+    for cols in [19, 7, 8, 33, 2, 80, 20] {
+        term.resize(TerminalSize {
+            rows: 4,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+            dpi: 0,
+        });
+        for row in term.screen().all_lines() {
+            assert!(row.len() <= cols, "{} > {cols}", row.len());
+        }
+        assert_eq!(logical_lines(&term), expected, "cols={cols}");
+    }
+}
