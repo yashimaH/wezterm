@@ -670,3 +670,38 @@ fn compressed_wrap_matches_cell_storage() {
         }
     }
 }
+
+/// The compressed path builds each row directly, so it has to set the
+/// hyperlink flag itself. Rows without a link must not inherit it.
+#[test]
+fn compressed_wrap_flags_only_rows_with_hyperlinks() {
+    let mut linked = CellAttributes::blank();
+    linked.set_hyperlink(Some(Arc::new(Hyperlink::new("https://example.com/"))));
+
+    let mut line = Line::from_text("aaaa", &CellAttributes::blank(), SEQ_ZERO, None);
+    line.append_line(Line::from_text("bbbb", &linked, SEQ_ZERO, None), SEQ_ZERO);
+    line.append_line("cccc".into(), SEQ_ZERO);
+    line.compress_for_scrollback();
+
+    let flags: Vec<bool> = line
+        .wrap(4, 1)
+        .iter()
+        .map(|row| row.has_hyperlink())
+        .collect();
+    assert_eq!(flags, vec![false, true, false]);
+}
+
+/// Compressing a line that ends in a wide cell must record the width of that
+/// cell. Otherwise marking the line as wrapped splits the cell in half.
+#[test]
+fn compressed_line_ending_in_wide_cell_can_be_wrapped() {
+    let mut line: Line = "ab日".into();
+    line.compress_for_scrollback();
+    line.set_last_cell_was_wrapped(true, SEQ_ZERO);
+
+    let cells: Vec<(usize, usize, bool)> = line
+        .visible_cells()
+        .map(|c| (c.cell_index(), c.width(), c.attrs().wrapped()))
+        .collect();
+    assert_eq!(cells, vec![(0, 1, false), (1, 1, false), (2, 2, true)]);
+}
