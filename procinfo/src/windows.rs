@@ -438,3 +438,33 @@ impl ProcessSnapshot {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    /// A batch must be served by one enumeration of the system processes.
+    /// A child started after the first lookup is therefore only visible to
+    /// a new snapshot.
+    #[test]
+    fn snapshot_is_taken_once_on_first_use() {
+        let own_pid = std::process::id();
+        let snapshot = ProcessSnapshot::default();
+        assert_eq!(snapshot.with_root_pid(own_pid).unwrap().pid, own_pid);
+
+        // cmd.exe waits for input until its stdin pipe is closed
+        let mut child = Command::new("cmd.exe")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let from_old = snapshot.with_root_pid(child.id());
+        let from_new = LocalProcessInfo::with_root_pid(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert!(from_old.is_none());
+        assert_eq!(from_new.unwrap().ppid, own_pid);
+    }
+}
