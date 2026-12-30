@@ -6,6 +6,7 @@ use crate::renderstate::BorrowedLayers;
 use ::window::bitmaps::TextureRect;
 use ::window::color::LinearRgba;
 use config::HsbTransform;
+use std::convert::TryInto;
 
 /// Each cell is composed of two triangles built from 4 vertices.
 /// The buffer is organized row by row.
@@ -109,49 +110,49 @@ pub trait QuadTrait {
 
 pub enum QuadImpl<'a> {
     Vert(Quad<'a>),
-    Boxed(&'a mut BoxedQuad),
+    Cached(&'a mut CachedQuad),
 }
 
 impl<'a> QuadTrait for QuadImpl<'a> {
     fn set_texture_discrete(&mut self, x1: f32, x2: f32, y1: f32, y2: f32) {
         match self {
             Self::Vert(q) => q.set_texture_discrete(x1, x2, y1, y2),
-            Self::Boxed(q) => q.set_texture_discrete(x1, x2, y1, y2),
+            Self::Cached(q) => q.set_texture_discrete(x1, x2, y1, y2),
         }
     }
 
     fn set_has_color_impl(&mut self, has_color: f32) {
         match self {
             Self::Vert(q) => q.set_has_color_impl(has_color),
-            Self::Boxed(q) => q.set_has_color_impl(has_color),
+            Self::Cached(q) => q.set_has_color_impl(has_color),
         }
     }
 
     fn set_fg_color(&mut self, color: LinearRgba) {
         match self {
             Self::Vert(q) => q.set_fg_color(color),
-            Self::Boxed(q) => q.set_fg_color(color),
+            Self::Cached(q) => q.set_fg_color(color),
         }
     }
 
     fn set_alt_color_and_mix_value(&mut self, color: LinearRgba, mix_value: f32) {
         match self {
             Self::Vert(q) => q.set_alt_color_and_mix_value(color, mix_value),
-            Self::Boxed(q) => q.set_alt_color_and_mix_value(color, mix_value),
+            Self::Cached(q) => q.set_alt_color_and_mix_value(color, mix_value),
         }
     }
 
     fn set_hsv(&mut self, hsv: Option<HsbTransform>) {
         match self {
             Self::Vert(q) => q.set_hsv(hsv),
-            Self::Boxed(q) => q.set_hsv(hsv),
+            Self::Cached(q) => q.set_hsv(hsv),
         }
     }
 
     fn set_position(&mut self, left: f32, top: f32, right: f32, bottom: f32) {
         match self {
             Self::Vert(q) => q.set_position(left, top, right, bottom),
-            Self::Boxed(q) => q.set_position(left, top, right, bottom),
+            Self::Cached(q) => q.set_position(left, top, right, bottom),
         }
     }
 }
@@ -217,13 +218,9 @@ pub trait TripleLayerQuadAllocatorTrait {
     fn extend_with(&mut self, layer_num: usize, vertices: &[Vertex]);
 }
 
-/// We prefer to allocate a quad at a time for HeapQuadAllocator
-/// because we tend to end up with fairly large arrays of Vertex
-/// and the total amount of contiguous memory is in the MB range,
-/// which is a bit gnarly to reallocate, and can waste several MB
-/// in unused capacity
+/// Compact representation of four vertices with shared color attributes.
 #[derive(Default)]
-pub struct BoxedQuad {
+pub struct CachedQuad {
     position: (f32, f32, f32, f32),
     fg_color: [f32; 4],
     alt_color: [f32; 4],
@@ -233,7 +230,7 @@ pub struct BoxedQuad {
     mix_value: f32,
 }
 
-impl QuadTrait for BoxedQuad {
+impl QuadTrait for CachedQuad {
     fn set_texture_discrete(&mut self, x1: f32, x2: f32, y1: f32, y2: f32) {
         self.tex = (x1, x2, y1, y2);
     }
@@ -261,7 +258,7 @@ impl QuadTrait for BoxedQuad {
     }
 }
 
-impl BoxedQuad {
+impl CachedQuad {
     fn from_vertices(verts: &[Vertex; VERTICES_PER_CELL]) -> Self {
         let [x1, y1] = verts[V_TOP_LEFT].tex;
         let [x2, y2] = verts[V_BOT_RIGHT].tex;
@@ -310,9 +307,7 @@ impl BoxedQuad {
 
 #[derive(Default)]
 pub struct HeapQuadAllocator {
-    layer0: Vec<Box<BoxedQuad>>,
-    layer1: Vec<Box<BoxedQuad>>,
-    layer2: Vec<Box<BoxedQuad>>,
+    layers: [Vec<CachedQuad>; 3],
 }
 
 impl std::fmt::Debug for HeapQuadAllocator {
@@ -322,9 +317,17 @@ impl std::fmt::Debug for HeapQuadAllocator {
 }
 
 impl HeapQuadAllocator {
+    // A line is built once and replayed many times. Avoid caching spare
+    // capacity from geometric growth for the lifetime of the line.
+    pub fn shrink_to_fit(&mut self) {
+        for layer in &mut self.layers {
+            layer.shrink_to_fit();
+        }
+    }
+
     pub fn apply_to(&self, other: &mut TripleLayerQuadAllocator) -> anyhow::Result<()> {
         let start = std::time::Instant::now();
-        for (layer_num, quads) in [(0, &self.layer0), (1, &self.layer1), (2, &self.layer2)] {
+        for (layer_num, quads) in self.layers.iter().enumerate() {
             for quad in quads {
                 other.extend_with(layer_num, &quad.to_vertices());
             }
@@ -336,17 +339,11 @@ impl HeapQuadAllocator {
 
 impl TripleLayerQuadAllocatorTrait for HeapQuadAllocator {
     fn allocate(&mut self, layer_num: usize) -> anyhow::Result<QuadImpl<'_>> {
-        let quads = match layer_num {
-            0 => &mut self.layer0,
-            1 => &mut self.layer1,
-            2 => &mut self.layer2,
-            _ => unreachable!(),
-        };
-
-        quads.push(Box::new(BoxedQuad::default()));
+        let quads = &mut self.layers[layer_num];
+        quads.push(CachedQuad::default());
 
         let quad = quads.last_mut().unwrap();
-        Ok(QuadImpl::Boxed(quad))
+        Ok(QuadImpl::Cached(quad))
     }
 
     fn extend_with(&mut self, layer_num: usize, vertices: &[Vertex]) {
@@ -354,23 +351,11 @@ impl TripleLayerQuadAllocatorTrait for HeapQuadAllocator {
             return;
         }
 
-        let dest_quads = match layer_num {
-            0 => &mut self.layer0,
-            1 => &mut self.layer1,
-            2 => &mut self.layer2,
-            _ => unreachable!(),
-        };
-
-        // This is logically equivalent to
-        // https://doc.rust-lang.org/std/primitive.slice.html#method.as_chunks_unchecked
-        // which is currently nightly-only
-        assert_eq!(vertices.len() % VERTICES_PER_CELL, 0);
-        let src_quads: &[[Vertex; VERTICES_PER_CELL]] =
-            unsafe { std::slice::from_raw_parts(vertices.as_ptr().cast(), vertices.len() / 4) };
-
-        for quad in src_quads {
-            dest_quads.push(Box::new(BoxedQuad::from_vertices(quad)));
-        }
+        let quads = vertices.chunks_exact(VERTICES_PER_CELL);
+        assert!(quads.remainder().is_empty());
+        self.layers[layer_num].extend(quads.map(|quad| {
+            CachedQuad::from_vertices(quad.try_into().expect("chunk is VERTICES_PER_CELL long"))
+        }));
     }
 }
 
@@ -397,7 +382,28 @@ impl<'a> TripleLayerQuadAllocatorTrait for TripleLayerQuadAllocator<'a> {
 
 #[cfg(test)]
 #[test]
+fn replay_cached_layers_in_order() {
+    let mut line = HeapQuadAllocator::default();
+    for i in 0..33 {
+        line.allocate(i % 3)
+            .unwrap()
+            .set_position(i as f32, 1., 2., 3.);
+    }
+    line.shrink_to_fit();
+    let mut copy = HeapQuadAllocator::default();
+    line.apply_to(&mut TripleLayerQuadAllocator::Heap(&mut copy))
+        .unwrap();
+    for (layer, quads) in copy.layers.iter().enumerate() {
+        assert_eq!(quads.len(), 11);
+        for (i, quad) in quads.iter().enumerate() {
+            assert_eq!(quad.position, ((3 * i + layer) as f32, 1., 2., 3.));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn size() {
     assert_eq!(std::mem::size_of::<Vertex>() * VERTICES_PER_CELL, 272);
-    assert_eq!(std::mem::size_of::<BoxedQuad>(), 84);
+    assert_eq!(std::mem::size_of::<CachedQuad>(), 84);
 }
