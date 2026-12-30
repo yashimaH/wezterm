@@ -8,6 +8,9 @@ mod linux;
 mod macos;
 mod windows;
 
+#[cfg(windows)]
+pub use windows::ProcessSnapshot;
+
 #[derive(Debug, Copy, Clone)]
 #[cfg_attr(feature = "lua", derive(FromDynamic, ToDynamic))]
 pub enum LocalProcessStatus {
