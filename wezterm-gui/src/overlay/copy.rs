@@ -7,8 +7,8 @@ use config::keyassignment::{
 };
 use mux::domain::DomainId;
 use mux::pane::{
-    CachePolicy, ForEachPaneLogicalLine, LogicalLine, Pane, PaneId, Pattern, PatternType,
-    PerformAssignmentResult, SearchResult, WithPaneLines,
+    CachePolicy, ForEachPaneLogicalLine, LogicalLine, Pane, PaneId, PaneTitleContext,
+    PaneTitleInfo, Pattern, PatternType, PerformAssignmentResult, SearchResult, WithPaneLines,
 };
 use mux::renderable::*;
 use mux::tab::TabId;
@@ -1101,6 +1101,16 @@ impl Pane for CopyOverlay {
 
     fn get_title(&self) -> String {
         format!("Copy mode: {}", self.delegate.get_title())
+    }
+
+    fn get_title_info(&self, context: &PaneTitleContext) -> PaneTitleInfo {
+        PaneTitleInfo {
+            // Runs on the GUI thread; avoid the blocking lookup in get_title.
+            title: format!("Copy mode: {}", self.delegate.get_title_info(context).title),
+            has_unseen_output: self.has_unseen_output(),
+            user_vars: self.copy_user_vars(),
+            progress: self.get_progress(),
+        }
     }
 
     fn send_paste(&self, text: &str) -> anyhow::Result<()> {

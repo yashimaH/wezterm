@@ -42,7 +42,8 @@ use config::{
 use lfucache::*;
 use mlua::{FromLua, LuaSerdeExt, UserData, UserDataFields};
 use mux::pane::{
-    CachePolicy, CloseReason, Pane, PaneId, Pattern as MuxPattern, PerformAssignmentResult,
+    CachePolicy, CloseReason, Pane, PaneId, PaneTitleContext, Pattern as MuxPattern,
+    PerformAssignmentResult,
 };
 use mux::renderable::RenderableDimensions;
 use mux::tab::{
@@ -236,11 +237,13 @@ impl UserData for TabInformation {
             let mux = Mux::get();
             let mut panes = vec![];
             if let Some(tab) = mux.get_tab(this.tab_id) {
+                let context = PaneTitleContext::default();
                 panes = tab
                     .iter_panes()
                     .iter()
-                    .map(TermWindow::pos_pane_to_pane_info)
+                    .map(|pos| TermWindow::pos_pane_to_pane_info(pos, &context))
                     .collect();
+                context.submit_refreshes();
             }
             Ok(panes)
         });
@@ -1965,8 +1968,7 @@ impl TermWindow {
             Some(window) => window,
             _ => return,
         };
-        let tabs = self.get_tab_information();
-        let panes = self.get_pane_information();
+        let (tabs, panes) = self.get_title_information(&window);
         let active_tab = tabs.iter().find(|t| t.is_active).cloned();
         let active_pane = panes.iter().find(|p| p.is_active).cloned();
 
@@ -3438,63 +3440,63 @@ impl TermWindow {
         }
     }
 
-    fn pos_pane_to_pane_info(pos: &PositionedPane) -> PaneInformation {
+    fn pos_pane_to_pane_info(pos: &PositionedPane, context: &PaneTitleContext) -> PaneInformation {
+        let info = pos.pane.get_title_info(context);
         PaneInformation {
             pane_id: pos.pane.pane_id(),
             pane_index: pos.index,
             is_active: pos.is_active,
             is_zoomed: pos.is_zoomed,
-            has_unseen_output: pos.pane.has_unseen_output(),
+            has_unseen_output: info.has_unseen_output,
             left: pos.left,
             top: pos.top,
             width: pos.width,
             height: pos.height,
             pixel_width: pos.pixel_width,
             pixel_height: pos.pixel_height,
-            title: pos.pane.get_title(),
-            user_vars: pos.pane.copy_user_vars(),
-            progress: pos.pane.get_progress(),
+            title: info.title,
+            user_vars: info.user_vars,
+            progress: info.progress,
         }
     }
 
-    fn get_tab_information(&mut self) -> Vec<TabInformation> {
-        let mux = Mux::get();
-        let window = match mux.get_window(self.mux_window_id) {
-            Some(window) => window,
-            _ => return vec![],
-        };
+    /// Collect the tabs, and the panes of the active tab, in a single pass so
+    /// that they share one process snapshot and one background refresh.
+    fn get_title_information(
+        &self,
+        window: &mux::window::Window,
+    ) -> (Vec<TabInformation>, Vec<PaneInformation>) {
         let tab_index = window.get_active_tab_idx();
+        let last_active = window.get_last_active_tab_idx();
+        let mut active_panes = Vec::new();
+        let context = PaneTitleContext::default();
+        let pane_info = |pos: &PositionedPane| Self::pos_pane_to_pane_info(pos, &context);
 
-        window
+        let tabs = window
             .iter_tabs()
             .enumerate()
             .map(|(idx, tab)| {
                 let panes = self.get_pos_panes_for_tab(tab);
+                let active_pane = if idx == tab_index {
+                    active_panes = panes.iter().map(pane_info).collect();
+                    active_panes.iter().find(|p| p.is_active).cloned()
+                } else {
+                    panes.iter().find(|p| p.is_active).map(pane_info)
+                };
 
                 TabInformation {
                     tab_index: idx,
                     tab_id: tab.tab_id(),
                     is_active: tab_index == idx,
-                    is_last_active: window
-                        .get_last_active_tab_idx()
-                        .map(|last_active| last_active == idx)
-                        .unwrap_or(false),
+                    is_last_active: last_active == Some(idx),
                     window_id: self.mux_window_id,
                     tab_title: tab.get_title(),
-                    active_pane: panes
-                        .iter()
-                        .find(|p| p.is_active)
-                        .map(Self::pos_pane_to_pane_info),
+                    active_pane,
                 }
             })
-            .collect()
-    }
-
-    fn get_pane_information(&self) -> Vec<PaneInformation> {
-        self.get_panes_to_render()
-            .iter()
-            .map(Self::pos_pane_to_pane_info)
-            .collect()
+            .collect();
+        context.submit_refreshes();
+        (tabs, active_panes)
     }
 
     fn get_pos_panes_for_tab(&self, tab: &Arc<Tab>) -> Vec<PositionedPane> {

@@ -24,6 +24,25 @@ use wezterm_term::{
 static PANE_ID: ::std::sync::atomic::AtomicUsize = ::std::sync::atomic::AtomicUsize::new(0);
 pub type PaneId = usize;
 
+/// Shared only while collecting the pane titles for a single update.
+/// Call `submit_refreshes` once the titles have been collected; dropping the
+/// context instead cancels the queued refreshes, and a later update retries.
+#[derive(Default)]
+pub struct PaneTitleContext {
+    #[cfg(windows)]
+    pub(crate) processes: procinfo::ProcessSnapshot,
+    #[cfg(windows)]
+    pub(crate) pending: std::cell::RefCell<Vec<crate::localpane::TitleRefresh>>,
+}
+
+/// Terminal state used together when formatting window and tab titles.
+pub struct PaneTitleInfo {
+    pub title: String,
+    pub has_unseen_output: bool,
+    pub user_vars: HashMap<String, String>,
+    pub progress: Progress,
+}
+
 pub fn alloc_pane_id() -> PaneId {
     PANE_ID.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed)
 }
@@ -237,6 +256,21 @@ pub trait Pane: Downcast + Send + Sync {
     fn get_dimensions(&self) -> RenderableDimensions;
 
     fn get_title(&self) -> String;
+
+    /// Collect the state needed to format window and tab titles.
+    /// Unlike `get_title`, this may return an expired process name to avoid
+    /// blocking the GUI; `MuxNotification::WindowInvalidated` follows if the
+    /// refreshed name differs. Panes that wrap another pane should delegate
+    /// the title lookup to this method rather than to `get_title`.
+    fn get_title_info(&self, _context: &PaneTitleContext) -> PaneTitleInfo {
+        PaneTitleInfo {
+            title: self.get_title(),
+            has_unseen_output: self.has_unseen_output(),
+            user_vars: self.copy_user_vars(),
+            progress: self.get_progress(),
+        }
+    }
+
     fn get_progress(&self) -> Progress {
         Progress::None
     }
