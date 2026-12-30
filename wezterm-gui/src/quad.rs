@@ -401,6 +401,50 @@ fn replay_cached_layers_in_order() {
     }
 }
 
+/// Copying vertices into the cache and replaying them must preserve every
+/// attribute, for more than one quad per call.
+#[cfg(test)]
+#[test]
+fn cached_quads_round_trip_all_attributes() {
+    let mut vertices = vec![Vertex::default(); 3 * VERTICES_PER_CELL];
+    for (i, vert) in vertices.chunks_exact_mut(VERTICES_PER_CELL).enumerate() {
+        let n = i as f32;
+        let mut quad = Quad { vert };
+        quad.set_position(n, n + 1., n + 2., n + 3.);
+        quad.set_texture_discrete(n + 0.1, n + 0.2, n + 0.3, n + 0.4);
+        quad.set_fg_color(LinearRgba::with_components(0.1, 0.2, 0.3, n));
+        quad.set_alt_color_and_mix_value(LinearRgba::with_components(0.4, 0.5, 0.6, n), 0.7);
+        quad.set_hsv(Some(HsbTransform {
+            hue: 0.8,
+            saturation: 0.9,
+            brightness: n,
+        }));
+        quad.set_grayscale();
+    }
+
+    let mut cache = HeapQuadAllocator::default();
+    cache.extend_with(1, &[]);
+    cache.extend_with(1, &vertices);
+    cache.shrink_to_fit();
+    assert!(cache.layers[0].is_empty() && cache.layers[2].is_empty());
+
+    let replayed: Vec<Vertex> = cache.layers[1]
+        .iter()
+        .flat_map(|quad| quad.to_vertices())
+        .collect();
+    assert_eq!(
+        bytemuck::cast_slice::<_, u8>(&replayed),
+        bytemuck::cast_slice::<_, u8>(&vertices)
+    );
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic]
+fn partial_quads_are_rejected() {
+    HeapQuadAllocator::default().extend_with(0, &[Vertex::default(); VERTICES_PER_CELL + 1]);
+}
+
 #[cfg(test)]
 #[test]
 fn size() {
