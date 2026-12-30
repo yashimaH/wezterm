@@ -947,4 +947,27 @@ assert(wezterm.emit('bar', 42, 'woot') == true)
 
         Ok(())
     }
+
+    #[test]
+    fn event_handler_is_the_first_one_registered() -> anyhow::Result<()> {
+        let lua = Lua::new();
+        assert!(get_event_handler(&lua, "test")?.is_none());
+        assert_eq!(
+            emit_sync_callback(&lua, ("test".to_string(), ()))?,
+            mlua::Value::Nil
+        );
+
+        for n in 1..=2 {
+            let func = lua.create_function(move |_, ()| Ok(n))?;
+            register_event(&lua, ("test".to_string(), func))?;
+        }
+        let handler = get_event_handler(&lua, "test")?.unwrap();
+        assert_eq!(handler.call::<_, i64>(())?, 1);
+        assert_eq!(
+            emit_sync_callback(&lua, ("test".to_string(), ()))?,
+            mlua::Value::Integer(1)
+        );
+        assert!(get_event_handler(&lua, "other")?.is_none());
+        Ok(())
+    }
 }

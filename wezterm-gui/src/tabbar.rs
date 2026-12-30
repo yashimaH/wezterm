@@ -328,6 +328,82 @@ fn is_tab_hover(mouse_x: Option<usize>, x: usize, tab_title_len: usize) -> bool 
 mod tests {
     use super::*;
 
+    fn make_tab(tab_index: usize, title: &str) -> TabInformation {
+        TabInformation {
+            tab_index,
+            tab_id: tab_index,
+            is_active: tab_index == 0,
+            is_last_active: false,
+            window_id: 1,
+            tab_title: title.into(),
+            active_pane: Some(PaneInformation {
+                pane_id: tab_index,
+                pane_index: 0,
+                is_active: true,
+                is_zoomed: false,
+                has_unseen_output: false,
+                left: 0,
+                top: 0,
+                width: 80,
+                height: 24,
+                pixel_width: 640,
+                pixel_height: 384,
+                title: "pane".into(),
+                user_vars: Default::default(),
+                progress: Progress::None,
+            }),
+        }
+    }
+
+    /// Without a formatter the title from the first layout pass is reused, so
+    /// it must still be truncated to the width chosen by the second pass.
+    #[test]
+    fn built_in_titles_are_laid_out_without_a_formatter() {
+        config::designate_this_as_the_main_thread();
+        let config = ConfigHandle::default_config();
+        let tabs = [make_tab(0, "first"), make_tab(1, &"long".repeat(20))];
+        let panes = [tabs[0].active_pane.clone().unwrap()];
+        let build =
+            |width, mouse_x| TabBarState::new(width, mouse_x, &tabs, &panes, None, &config, "", "");
+        let tab_widths = |bar: &TabBarState| -> Vec<usize> {
+            bar.items()
+                .iter()
+                .filter(|item| matches!(item.item, TabBarItem::Tab { .. }))
+                .map(|item| item.width)
+                .collect()
+        };
+
+        let wide = build(200, None);
+        let text = wide.line().as_str().to_string();
+        assert!(text.contains("1: first"), "{}", text);
+        assert!(text.contains("2: longlong"), "{}", text);
+        let widths = tab_widths(&wide);
+        assert_eq!(widths.len(), 2);
+        assert_eq!(widths[1], config.tab_max_width);
+
+        // Hovering changes the colors, but not the built-in text.
+        let hover = build(200, Some(widths[0] + 1));
+        assert_eq!(hover.line().as_str(), wide.line().as_str());
+        assert_eq!(tab_widths(&hover), widths);
+    }
+
+    #[test]
+    fn failing_callback_falls_back_to_the_built_in_title() -> anyhow::Result<()> {
+        let lua = mlua::Lua::new();
+        let config = ConfigHandle::default_config();
+        let tabs = [make_tab(0, "tab")];
+        let callback = lua.load("return function() error('oops') end").eval()?;
+        config::lua::register_event(&lua, ("format-tab-title".into(), callback))?;
+        let formatter = TabTitleFormatter::new(&lua, &tabs, &[], &config)?.unwrap();
+        assert!(formatter.format(&tabs[0], false, 20).is_err());
+
+        let title = compute_tab_title(&tabs[0], Some(&formatter), &config, false, 20);
+        let built_in = compute_tab_title(&tabs[0], None, &config, false, 20);
+        assert_eq!(title.items, built_in.items);
+        assert_eq!(title.len, built_in.len);
+        Ok(())
+    }
+
     #[test]
     fn title_callbacks_get_fresh_tables_on_each_pass() -> anyhow::Result<()> {
         let lua = mlua::Lua::new();
