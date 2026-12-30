@@ -792,6 +792,18 @@ pub async fn emit_event<'lua>(
     }
 }
 
+/// Look up the first callback before constructing potentially expensive arguments.
+pub fn get_event_handler<'lua>(
+    lua: &'lua Lua,
+    name: &str,
+) -> mlua::Result<Option<mlua::Function<'lua>>> {
+    let decorated_name = format!("wezterm-event-{}", name);
+    match lua.named_registry_value(&decorated_name)? {
+        mlua::Value::Table(tbl) => tbl.sequence_values::<mlua::Function>().next().transpose(),
+        _ => Ok(None),
+    }
+}
+
 pub fn emit_sync_callback<'lua, A>(
     lua: &'lua Lua,
     (name, args): (String, A),
@@ -799,17 +811,9 @@ pub fn emit_sync_callback<'lua, A>(
 where
     A: IntoLuaMulti<'lua>,
 {
-    let decorated_name = format!("wezterm-event-{}", name);
-    let tbl: mlua::Value = lua.named_registry_value(&decorated_name)?;
-    match tbl {
-        mlua::Value::Table(tbl) => {
-            for func in tbl.sequence_values::<mlua::Function>() {
-                let func = func?;
-                return func.call(args);
-            }
-            Ok(mlua::Value::Nil)
-        }
-        _ => Ok(mlua::Value::Nil),
+    match get_event_handler(lua, &name)? {
+        Some(func) => func.call(args),
+        None => Ok(mlua::Value::Nil),
     }
 }
 
@@ -820,17 +824,9 @@ pub async fn emit_async_callback<'lua, A>(
 where
     A: IntoLuaMulti<'lua>,
 {
-    let decorated_name = format!("wezterm-event-{}", name);
-    let tbl: mlua::Value = lua.named_registry_value(&decorated_name)?;
-    match tbl {
-        mlua::Value::Table(tbl) => {
-            for func in tbl.sequence_values::<mlua::Function>() {
-                let func = func?;
-                return func.call_async(args).await;
-            }
-            Ok(mlua::Value::Nil)
-        }
-        _ => Ok(mlua::Value::Nil),
+    match get_event_handler(lua, &name)? {
+        Some(func) => func.call_async(args).await,
+        None => Ok(mlua::Value::Nil),
     }
 }
 

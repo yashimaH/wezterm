@@ -62,31 +62,83 @@ pub fn dynamic_to_lua_value<'lua>(
     lua: &'lua mlua::Lua,
     value: DynValue,
 ) -> mlua::Result<mlua::Value<'lua>> {
+    dynamic_to_lua_value_ref(lua, &value)
+}
+
+// Defer conversion to mlua's bulk table constructors. In particular, string
+// keys can go straight onto the Lua stack without allocating a registry handle
+// for every key on every call.
+struct DynamicRef<'a>(&'a DynValue);
+
+impl<'lua> IntoLua<'lua> for DynamicRef<'_> {
+    fn into_lua(self, lua: &'lua mlua::Lua) -> mlua::Result<LuaValue<'lua>> {
+        dynamic_to_lua_value_ref(lua, self.0)
+    }
+}
+
+/// Create independent Lua tables from a reusable dynamic value.
+pub fn dynamic_to_lua_value_ref<'lua>(
+    lua: &'lua mlua::Lua,
+    value: &DynValue,
+) -> mlua::Result<mlua::Value<'lua>> {
     Ok(match value {
         DynValue::Null => LuaValue::Nil,
-        DynValue::Bool(b) => LuaValue::Boolean(b),
-        DynValue::String(s) => s.into_lua(lua)?,
-        DynValue::U64(u) => u.into_lua(lua)?,
-        DynValue::F64(u) => u.into_lua(lua)?,
-        DynValue::I64(u) => u.into_lua(lua)?,
+        DynValue::Bool(b) => LuaValue::Boolean(*b),
+        DynValue::String(s) => s.as_str().into_lua(lua)?,
+        DynValue::U64(u) => (*u).into_lua(lua)?,
+        DynValue::F64(u) => (*u).into_lua(lua)?,
+        DynValue::I64(u) => (*u).into_lua(lua)?,
         DynValue::Array(array) => {
-            let table = lua.create_table()?;
-            for (idx, value) in array.into_iter().enumerate() {
-                table.set(idx + 1, dynamic_to_lua_value(lua, value)?)?;
-            }
-            LuaValue::Table(table)
+            LuaValue::Table(lua.create_sequence_from(array.iter().map(DynamicRef))?)
         }
         DynValue::Object(object) => {
-            let table = lua.create_table()?;
-            for (key, value) in object.into_iter() {
-                table.set(
-                    dynamic_to_lua_value(lua, key)?,
-                    dynamic_to_lua_value(lua, value)?,
-                )?;
-            }
+            let table = if object.keys().all(|k| matches!(k, DynValue::String(_))) {
+                lua.create_table_from(object.iter().map(|(key, value)| {
+                    let DynValue::String(key) = key else {
+                        unreachable!()
+                    };
+                    (key.as_str(), DynamicRef(value))
+                }))?
+            } else {
+                lua.create_table_from(
+                    object
+                        .iter()
+                        .map(|(key, value)| (DynamicRef(key), DynamicRef(value))),
+                )?
+            };
             LuaValue::Table(table)
         }
     })
+}
+
+#[test]
+fn bulk_conversion_preserves_mixed_keys_and_array_holes() -> mlua::Result<()> {
+    let lua = mlua::Lua::new();
+    let array =
+        DynValue::Array(vec![DynValue::Bool(true), DynValue::Null, DynValue::I64(42)].into());
+    let data = DynValue::Object(
+        vec![
+            (DynValue::String("nested".into()), array),
+            (DynValue::I64(7), DynValue::String("numeric".into())),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let check: mlua::Function = lua
+        .load(
+            r#"
+        return function(t)
+            assert(t[7] == 'numeric' and t['7'] == nil)
+            assert(t.nested[1] and t.nested[2] == nil and t.nested[3] == 42)
+            t.nested[1] = false
+        end
+    "#,
+        )
+        .eval()?;
+    for _ in 0..2 {
+        check.call::<_, ()>(dynamic_to_lua_value_ref(&lua, &data)?)?;
+    }
+    Ok(())
 }
 
 pub fn lua_value_to_dynamic(value: LuaValue) -> mlua::Result<DynValue> {
