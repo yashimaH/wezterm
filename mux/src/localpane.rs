@@ -1561,6 +1561,37 @@ mod title_refresh_tests {
         }
     }
 
+    /// Collecting everything under one lock must match the individual getters,
+    /// and an explicit title must not cause any process lookup.
+    #[test]
+    fn title_info_matches_the_individual_getters() {
+        let pane = test_pane();
+        pane.perform_actions(vec![
+            Action::OperatingSystemCommand(Box::new(
+                termwiz::escape::OperatingSystemCommand::SetWindowTitle("custom".into()),
+            )),
+            Action::OperatingSystemCommand(Box::new(
+                termwiz::escape::OperatingSystemCommand::ITermProprietary(
+                    termwiz::escape::osc::ITermProprietary::SetUserVar {
+                        name: "key".into(),
+                        value: "value".into(),
+                    },
+                ),
+            )),
+        ]);
+
+        let context = PaneTitleContext::default();
+        let info = pane.get_title_info(&context);
+        assert_eq!(info.title, "custom");
+        assert_eq!(info.title, pane.get_title());
+        assert_eq!(info.user_vars.get("key").map(|s| s.as_str()), Some("value"));
+        assert_eq!(info.user_vars, pane.copy_user_vars());
+        assert_eq!(info.has_unseen_output, pane.has_unseen_output());
+        assert_eq!(info.progress, pane.get_progress());
+        assert!(context.pending.borrow().is_empty());
+        assert!(pane.proc_list.lock().is_none());
+    }
+
     fn pane_with_expired_name() -> LocalPane {
         let pane = test_pane();
         // The Windows process API skips the test runner's own start time.
