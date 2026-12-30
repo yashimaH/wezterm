@@ -193,7 +193,7 @@ C(
         ],
         len: 23,
         last_cell_width: Some(
-            1,
+            2,
         ),
     },
 )
@@ -611,4 +611,62 @@ Line {
 }
 "#
     );
+}
+
+#[test]
+fn last_cluster_wrap_matches_visible_cell() {
+    for text in ["", "plain", "A日", "e\u{301}👩‍💻"] {
+        let mut line: Line = text.into();
+        line.compress_for_scrollback();
+        assert!(!line.last_cell_was_wrapped());
+        for wrapped in [true, false, true] {
+            line.set_last_cell_was_wrapped(wrapped, SEQ_ZERO);
+            assert_eq!(line.last_cell_was_wrapped(), wrapped);
+            assert_eq!(
+                line.visible_cells().last().unwrap().attrs().wrapped(),
+                wrapped
+            );
+        }
+        // A wrapped run followed by unwrapped text is no longer the last run.
+        line.set_cell(
+            line.len(),
+            Cell::new('x', CellAttributes::blank()),
+            SEQ_ZERO,
+        );
+        assert!(!line.last_cell_was_wrapped());
+    }
+}
+
+#[test]
+fn compressed_wrap_matches_cell_storage() {
+    for text in [
+        "",
+        "    ",
+        "abcdef  ",
+        "a  b c",
+        "a\u{65e5}\u{672c}b",
+        "e\u{301}\u{1f469}\u{200d}\u{1f4bb}xy",
+        "a\u{65e5}  ",
+    ] {
+        let mut line = Line::from_text(text, &CellAttributes::blank(), SEQ_ZERO, None);
+        for (i, cell) in line.cells_mut().iter_mut().enumerate() {
+            cell.attrs_mut().set_italic(i % 3 == 1);
+        }
+        let mut compact = line.clone();
+        compact.compress_for_scrollback();
+        for width in 0..=9 {
+            let expected = line.clone().wrap(width, 42);
+            let got = compact.clone().wrap(width, 42);
+            assert_eq!(expected.len(), got.len());
+            for (a, b) in expected.iter().zip(&got) {
+                assert_eq!(a.len(), b.len());
+                assert_eq!(a.last_cell_was_wrapped(), b.last_cell_was_wrapped());
+                assert_eq!(a.visible_cells().count(), b.visible_cells().count());
+                for (x, y) in a.visible_cells().zip(b.visible_cells()) {
+                    assert!(x.same_contents(&y));
+                    assert_eq!(x.cell_index(), y.cell_index());
+                }
+            }
+        }
+    }
 }
