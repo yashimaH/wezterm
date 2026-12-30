@@ -1756,6 +1756,21 @@ fn default_initial_cols() -> u16 {
 }
 
 pub fn default_hyperlink_rules() -> Vec<hyperlink::Rule> {
+    static RULES: std::sync::OnceLock<Vec<hyperlink::Rule>> = std::sync::OnceLock::new();
+    RULES.get_or_init(build_default_hyperlink_rules).clone()
+}
+
+#[test]
+fn default_hyperlink_rules_are_independent() {
+    let mut custom = default_hyperlink_rules();
+    custom[0].format.clear();
+    let defaults = default_hyperlink_rules();
+    assert_eq!(defaults[0].format, "$1");
+    let matches = hyperlink::Rule::match_hyperlinks("(https://example.org)", &defaults);
+    assert_eq!(matches[0].range, 1..20);
+}
+
+fn build_default_hyperlink_rules() -> Vec<hyperlink::Rule> {
     vec![
         // First handle URLs wrapped with punctuation (i.e. brackets)
         // e.g. [http://foo] (http://foo) <http://foo>
