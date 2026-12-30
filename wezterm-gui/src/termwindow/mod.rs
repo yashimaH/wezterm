@@ -2020,22 +2020,17 @@ impl TermWindow {
 
         let title = match config::run_immediate_with_lua_config(|lua| {
             if let Some(lua) = lua {
-                let tabs = lua.create_sequence_from(tabs.clone().into_iter())?;
-                let panes = lua.create_sequence_from(panes.clone().into_iter())?;
-
-                let v = config::lua::emit_sync_callback(
-                    &*lua,
-                    (
-                        "format-window-title".to_string(),
-                        (
-                            active_tab.clone(),
-                            active_pane.clone(),
-                            tabs,
-                            panes,
-                            (*self.config).clone(),
-                        ),
-                    ),
-                )?;
+                let Some(callback) = config::lua::get_event_handler(&lua, "format-window-title")?
+                else {
+                    return Ok(None);
+                };
+                let v = callback.call((
+                    active_tab.clone(),
+                    active_pane.clone(),
+                    lua.create_sequence_from(tabs.iter().cloned())?,
+                    lua.create_sequence_from(panes.iter().cloned())?,
+                    (*self.config).clone(),
+                ))?;
                 match &v {
                     mlua::Value::Nil => Ok(None),
                     _ => Ok(Some(String::from_lua(v, &*lua)?)),

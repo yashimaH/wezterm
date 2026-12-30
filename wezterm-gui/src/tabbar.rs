@@ -11,6 +11,7 @@ use termwiz::escape::parser::Parser;
 use termwiz::escape::{Action, ControlCode, CSI};
 use termwiz::surface::SEQ_ZERO;
 use termwiz_funcs::{format_as_escapes, FormatColor, FormatItem};
+use wezterm_dynamic::ToDynamic;
 use wezterm_term::{Line, Progress};
 use window::{IntegratedTitleButton, IntegratedTitleButtonAlignment, IntegratedTitleButtonStyle};
 
@@ -51,65 +52,78 @@ struct TitleText {
     has_indeterminate: bool,
 }
 
-fn call_format_tab_title(
-    tab: &TabInformation,
-    tab_info: &[TabInformation],
-    pane_info: &[PaneInformation],
-    config: &ConfigHandle,
-    hover: bool,
-    tab_max_width: usize,
-) -> Option<TitleText> {
-    match config::run_immediate_with_lua_config(|lua| {
-        if let Some(lua) = lua {
-            let tabs = lua.create_sequence_from(tab_info.iter().cloned())?;
-            let panes = lua.create_sequence_from(pane_info.iter().cloned())?;
+// Keep read-only userdata and the converted config for one tab bar update.
+// Each invocation still receives its own mutable arrays and config tree.
+struct TabTitleFormatter<'lua> {
+    lua: &'lua mlua::Lua,
+    callback: mlua::Function<'lua>,
+    tabs: Vec<mlua::AnyUserData<'lua>>,
+    panes: Vec<mlua::AnyUserData<'lua>>,
+    config: wezterm_dynamic::Value,
+}
 
-            let v = config::lua::emit_sync_callback(
-                &*lua,
-                (
-                    "format-tab-title".to_string(),
-                    (
-                        tab.clone(),
-                        tabs,
-                        panes,
-                        (**config).clone(),
-                        hover,
-                        tab_max_width,
-                    ),
-                ),
-            )?;
-            match &v {
-                mlua::Value::Nil => Ok(None),
-                mlua::Value::Table(_) => {
-                    let items = <Vec<FormatItem>>::from_lua(v, &*lua)?;
+impl<'lua> TabTitleFormatter<'lua> {
+    fn new(
+        lua: &'lua mlua::Lua,
+        tabs: &[TabInformation],
+        panes: &[PaneInformation],
+        config: &ConfigHandle,
+    ) -> mlua::Result<Option<Self>> {
+        let Some(callback) = config::lua::get_event_handler(lua, "format-tab-title")? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            lua,
+            callback,
+            tabs: tabs
+                .iter()
+                .map(|t| lua.create_userdata(t.clone()))
+                .collect::<mlua::Result<_>>()?,
+            panes: panes
+                .iter()
+                .map(|p| lua.create_userdata(p.clone()))
+                .collect::<mlua::Result<_>>()?,
+            config: config.to_dynamic(),
+        }))
+    }
 
-                    let esc = format_as_escapes(items.clone())?;
-                    let line = parse_status_text(&esc, CellAttributes::default());
+    fn format(
+        &self,
+        tab: &TabInformation,
+        hover: bool,
+        tab_max_width: usize,
+    ) -> anyhow::Result<Option<TitleText>> {
+        let v = self.callback.call((
+            tab.clone(),
+            self.lua.create_sequence_from(self.tabs.iter().cloned())?,
+            self.lua.create_sequence_from(self.panes.iter().cloned())?,
+            luahelper::dynamic_to_lua_value_ref(self.lua, &self.config)?,
+            hover,
+            tab_max_width,
+        ))?;
+        match &v {
+            mlua::Value::Nil => Ok(None),
+            mlua::Value::Table(_) => {
+                let items = <Vec<FormatItem>>::from_lua(v, self.lua)?;
 
-                    Ok(Some(TitleText {
-                        items,
-                        len: line.len(),
-                        has_indeterminate: false,
-                    }))
-                }
-                _ => {
-                    let s = String::from_lua(v, &*lua)?;
-                    let line = parse_status_text(&s, CellAttributes::default());
-                    Ok(Some(TitleText {
-                        len: line.len(),
-                        items: vec![FormatItem::Text(s)],
-                        has_indeterminate: false,
-                    }))
-                }
+                let esc = format_as_escapes(items.clone())?;
+                let line = parse_status_text(&esc, CellAttributes::default());
+
+                Ok(Some(TitleText {
+                    items,
+                    len: line.len(),
+                    has_indeterminate: false,
+                }))
             }
-        } else {
-            Ok(None)
-        }
-    }) {
-        Ok(s) => s,
-        Err(err) => {
-            log::warn!("format-tab-title: {}", err);
-            None
+            _ => {
+                let s = String::from_lua(v, self.lua)?;
+                let line = parse_status_text(&s, CellAttributes::default());
+                Ok(Some(TitleText {
+                    len: line.len(),
+                    items: vec![FormatItem::Text(s)],
+                    has_indeterminate: false,
+                }))
+            }
         }
     }
 }
@@ -202,13 +216,20 @@ fn spinner_phase(tab_id: usize) -> u64 {
 
 fn compute_tab_title(
     tab: &TabInformation,
-    tab_info: &[TabInformation],
-    pane_info: &[PaneInformation],
+    formatter: Option<&TabTitleFormatter<'_>>,
     config: &ConfigHandle,
     hover: bool,
     tab_max_width: usize,
 ) -> TitleText {
-    let title = call_format_tab_title(tab, tab_info, pane_info, config, hover, tab_max_width);
+    let title = formatter.and_then(
+        |formatter| match formatter.format(tab, hover, tab_max_width) {
+            Ok(title) => title,
+            Err(err) => {
+                log::warn!("format-tab-title: {}", err);
+                None
+            }
+        },
+    );
 
     match title {
         Some(title) => title,
@@ -301,6 +322,75 @@ fn is_tab_hover(mouse_x: Option<usize>, x: usize, tab_title_len: usize) -> bool 
     return mouse_x
         .map(|mouse_x| mouse_x >= x && mouse_x < x + tab_title_len)
         .unwrap_or(false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_callbacks_get_fresh_tables_on_each_pass() -> anyhow::Result<()> {
+        let lua = mlua::Lua::new();
+        let config = ConfigHandle::default_config();
+        let pane = PaneInformation {
+            pane_id: 1,
+            pane_index: 0,
+            is_active: true,
+            is_zoomed: false,
+            has_unseen_output: false,
+            left: 0,
+            top: 0,
+            width: 80,
+            height: 24,
+            pixel_width: 640,
+            pixel_height: 384,
+            title: "pane".into(),
+            user_vars: Default::default(),
+            progress: Progress::None,
+        };
+        let tab = TabInformation {
+            tab_index: 0,
+            tab_id: 1,
+            is_active: true,
+            is_last_active: false,
+            window_id: 1,
+            tab_title: "tab".into(),
+            active_pane: Some(pane.clone()),
+        };
+        let tabs = [tab];
+        let panes = [pane];
+        assert!(TabTitleFormatter::new(&lua, &tabs, &panes, &config)?.is_none());
+        let callback = lua
+            .load(
+                r#"
+            local retained
+            return function(tab, tabs, panes, config, hover, width)
+                if retained then
+                    assert(retained ~= config)
+                    assert(retained.window_padding ~= config.window_padding)
+                    assert(retained.window_padding.left == 'modified')
+                    assert(rawget(config, 'extra') == nil)
+                end
+                assert(tabs[1].tab_title == tab.tab_title)
+                assert(panes[1].title == tab.active_pane.title)
+                assert(config.window_padding.left ~= 'modified')
+                if not hover then
+                    retained = config
+                    config.extra = true
+                    tabs[1], panes[1], config.window_padding.left = nil, nil, 'modified'
+                    return nil
+                end
+                return string.rep('x', width)
+            end
+        "#,
+            )
+            .eval()?;
+        config::lua::register_event(&lua, ("format-tab-title".into(), callback))?;
+        let formatter = TabTitleFormatter::new(&lua, &tabs, &panes, &config)?.unwrap();
+        assert!(formatter.format(&tabs[0], false, 20)?.is_none());
+        assert_eq!(formatter.format(&tabs[0], true, 7)?.unwrap().len, 7);
+        Ok(())
+    }
 }
 
 impl TabBarState {
@@ -467,6 +557,21 @@ impl TabBarState {
 
         let mut active_tab_no = 0;
 
+        let lua = if config.show_tabs_in_tab_bar && !tab_info.is_empty() {
+            config::run_immediate_with_lua_config(Ok).unwrap()
+        } else {
+            None
+        };
+        let formatter = lua.as_deref().and_then(|lua| {
+            match TabTitleFormatter::new(lua, tab_info, pane_info, config) {
+                Ok(formatter) => formatter,
+                Err(err) => {
+                    log::warn!("format-tab-title: {}", err);
+                    None
+                }
+            }
+        });
+
         let tab_titles: Vec<TitleText> = if config.show_tabs_in_tab_bar {
             tab_info
                 .iter()
@@ -474,14 +579,7 @@ impl TabBarState {
                     if tab.is_active {
                         active_tab_no = tab.tab_index;
                     }
-                    compute_tab_title(
-                        tab,
-                        tab_info,
-                        pane_info,
-                        config,
-                        false,
-                        config.tab_max_width,
-                    )
+                    compute_tab_title(tab, formatter.as_ref(), config, false, config.tab_max_width)
                 })
                 .collect()
         } else {
@@ -543,21 +641,24 @@ impl TabBarState {
             line.append_line(left_status_line, SEQ_ZERO);
         }
 
-        for (tab_idx, tab_title) in tab_titles.iter().enumerate() {
+        for (tab_idx, tab_title) in tab_titles.into_iter().enumerate() {
             let tab_title_len = tab_title.len.min(tab_width_max);
             let active = tab_idx == active_tab_no;
             let hover = !active && is_tab_hover(mouse_x, x, tab_title_len);
 
-            // Recompute the title so that it factors in both the hover state
-            // and the adjusted maximum tab width based on available space.
-            let tab_title = compute_tab_title(
-                &tab_info[tab_idx],
-                tab_info,
-                pane_info,
-                config,
-                hover,
-                tab_width_max,
-            );
+            // Only Lua formatters depend on hover and the adjusted width.
+            // Preserve their second call even if the first returned nil.
+            let tab_title = if formatter.is_some() {
+                compute_tab_title(
+                    &tab_info[tab_idx],
+                    formatter.as_ref(),
+                    config,
+                    hover,
+                    tab_width_max,
+                )
+            } else {
+                tab_title
+            };
 
             let cell_attrs = if active {
                 &active_cell_attrs
@@ -571,7 +672,7 @@ impl TabBarState {
 
             has_indeterminate_progress |= tab_title.has_indeterminate;
 
-            let esc = format_as_escapes(tab_title.items.clone()).expect("already parsed ok above");
+            let esc = format_as_escapes(tab_title.items).expect("already parsed ok above");
             let mut tab_line = parse_status_text(
                 &esc,
                 if config.use_fancy_tab_bar {
