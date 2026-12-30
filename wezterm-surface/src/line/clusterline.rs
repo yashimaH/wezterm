@@ -110,11 +110,10 @@ impl ClusteredLine {
         let mut last_cell_width = None;
 
         for cell in iter {
-            let width = cell.width();
-            len += width;
-            last_cell_width = NonZeroU8::new(width as u8);
+            len += cell.width();
+            last_cell_width = NonZeroU8::new(cell.width() as u8);
 
-            if width > 1 {
+            if cell.width() > 1 {
                 is_double_wide
                     .get_or_insert_with(|| Box::new(FixedBitSet::with_capacity(hint)))
                     .set(cell.cell_index(), true);
@@ -124,18 +123,18 @@ impl ClusteredLine {
 
             last_cluster = match last_cluster.take() {
                 None => Some(Cluster {
-                    cell_width: width as u16,
+                    cell_width: cell.width() as u16,
                     attrs: cell.attrs().clone(),
                 }),
                 Some(cluster) if cluster.attrs != *cell.attrs() => {
                     clusters.push(cluster);
                     Some(Cluster {
-                        cell_width: width as u16,
+                        cell_width: cell.width() as u16,
                         attrs: cell.attrs().clone(),
                     })
                 }
                 Some(mut cluster) => {
-                    cluster.cell_width += width as u16;
+                    cluster.cell_width += cell.width() as u16;
                     Some(cluster)
                 }
             };
