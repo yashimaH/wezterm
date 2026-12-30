@@ -358,9 +358,20 @@ impl LocalProcessInfo {
     }
 
     pub fn with_root_pid(pid: u32) -> Option<Self> {
-        log::trace!("LocalProcessInfo::with_root_pid({}), getting snapshot", pid);
-        let procs = Snapshot::entries();
-        log::trace!("Got snapshot");
+        ProcessSnapshot::default().with_root_pid(pid)
+    }
+}
+
+/// Enumerate the system process list once for a batch of related lookups.
+/// Process details are still requested only for each root and its children.
+#[derive(Default)]
+pub struct ProcessSnapshot {
+    entries: std::cell::OnceCell<Vec<PROCESSENTRY32W>>,
+}
+
+impl ProcessSnapshot {
+    pub fn with_root_pid(&self, pid: u32) -> Option<LocalProcessInfo> {
+        let procs = self.entries.get_or_init(Snapshot::entries);
 
         fn build_proc(
             info: &PROCESSENTRY32W,
@@ -421,7 +432,7 @@ impl LocalProcessInfo {
         if let Some(info) = procs.iter().find(|info| info.th32ProcessID == pid) {
             let mut visited = HashSet::new();
             visited.insert(pid);
-            Some(build_proc(info, &procs, &mut visited))
+            Some(build_proc(info, procs, &mut visited))
         } else {
             None
         }

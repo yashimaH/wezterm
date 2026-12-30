@@ -1,7 +1,7 @@
 use crate::domain::DomainId;
 use crate::pane::{
-    CachePolicy, CloseReason, ForEachPaneLogicalLine, LogicalLine, Pane, PaneId, Pattern,
-    SearchResult, WithPaneLines,
+    CachePolicy, CloseReason, ForEachPaneLogicalLine, LogicalLine, Pane, PaneId, PaneTitleContext,
+    PaneTitleInfo, Pattern, SearchResult, WithPaneLines,
 };
 use crate::renderable::*;
 use crate::tmux::{TmuxDomain, TmuxDomainState};
@@ -64,21 +64,12 @@ struct CachedProcInfo {
     root: LocalProcessInfo,
     updated: Instant,
     foreground: LocalProcessInfo,
+    #[cfg(windows)]
+    refresh: std::sync::Weak<RefreshTicket>,
 }
 
 impl CachedProcInfo {
-    #[cfg(windows)]
-    fn apply_refresh(&mut self, previous_update: Instant, refreshed: Self) {
-        // A FetchImmediate lookup may have replaced the expired entry while
-        // the worker was taking its snapshot. Keep that newer result.
-        if self.updated == previous_update {
-            *self = refreshed;
-        }
-    }
-
-    fn fetch(pid: u32) -> Option<Self> {
-        let root = LocalProcessInfo::with_root_pid(pid)?;
-
+    fn new(root: LocalProcessInfo) -> Self {
         // Windows doesn't have any job control or session concept,
         // so we infer that the equivalent to the process group
         // leader is the most recently spawned program running
@@ -103,12 +94,133 @@ impl CachedProcInfo {
         let mut foreground = youngest.clone();
         foreground.children.clear();
 
-        log::trace!("CachedProcInfo updated");
-        Some(Self {
+        Self {
             root,
             foreground,
             updated: Instant::now(),
+            #[cfg(windows)]
+            refresh: Default::default(),
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct RefreshTicket {
+    // A synchronous lookup may supersede the worker, but the GUI still
+    // needs to learn that the information it formatted has changed.
+    changed_by_sync: AtomicBool,
+}
+
+#[cfg(windows)]
+pub(crate) struct TitleRefresh {
+    pane_id: PaneId,
+    pid: u32,
+    start_time: u64,
+    ticket: Arc<RefreshTicket>,
+}
+
+#[cfg(windows)]
+impl CachedProcInfo {
+    fn queue_refresh(&mut self, pane_id: PaneId, context: &PaneTitleContext) {
+        // Dropping a failed or cancelled request makes the cache retryable.
+        if self.refresh.strong_count() == 0 {
+            let ticket = Arc::new(RefreshTicket::default());
+            self.refresh = Arc::downgrade(&ticket);
+            context.pending.borrow_mut().push(TitleRefresh {
+                pane_id,
+                pid: self.root.pid,
+                start_time: self.root.start_time,
+                ticket,
+            });
+        }
+    }
+
+    fn title_changed(&self, next: &Self) -> bool {
+        self.foreground.name != next.foreground.name
+            || self.foreground.executable != next.foreground.executable
+            || self.foreground.cwd != next.foreground.cwd
+    }
+
+    fn note_sync_refresh(&self, next: &Self) {
+        if let Some(ticket) = self.refresh.upgrade() {
+            if self.title_changed(next) {
+                ticket.changed_by_sync.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn accept_refresh(&mut self, request: &TitleRefresh, next: Option<Self>) -> bool {
+        if self.root.pid != request.pid || self.root.start_time != request.start_time {
+            return false;
+        }
+        if !self.refresh.ptr_eq(&Arc::downgrade(&request.ticket)) {
+            // Never overwrite a newer lookup. The cache lock serializes
+            // this check with note_sync_refresh, even if the worker failed.
+            return request
+                .ticket
+                .changed_by_sync
+                .swap(false, Ordering::Relaxed);
+        }
+        let Some(next) = next else { return false };
+        if self.root.pid != next.root.pid || self.root.start_time != next.root.start_time {
+            return false;
+        }
+        let changed = self.title_changed(&next);
+        *self = next;
+        changed
+    }
+}
+
+#[cfg(not(windows))]
+impl PaneTitleContext {
+    /// Only Windows defers title lookups.
+    pub fn submit_refreshes(self) {}
+}
+
+#[cfg(windows)]
+impl PaneTitleContext {
+    /// Refresh the expired titles in the background. Windows whose titles
+    /// changed are notified with `MuxNotification::WindowInvalidated`.
+    pub fn submit_refreshes(self) {
+        let requests = self.pending.into_inner();
+        if requests.is_empty() {
+            return;
+        }
+        // Submit one job to the blocking pool per update. The worker has
+        // no references to panes and never holds a terminal or cache lock.
+        promise::spawn::spawn_into_main_thread(async move {
+            let results = smol::unblock(move || {
+                let snapshot = procinfo::ProcessSnapshot::default();
+                requests
+                    .into_iter()
+                    .map(|request| {
+                        let next = snapshot.with_root_pid(request.pid).map(CachedProcInfo::new);
+                        (request, next)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await;
+            let Some(mux) = Mux::try_get() else { return };
+            let mut windows = HashSet::new();
+            for (request, next) in results {
+                let Some(pane) = mux.get_pane(request.pane_id) else {
+                    continue;
+                };
+                let Some(local) = pane.downcast_ref::<LocalPane>() else {
+                    continue;
+                };
+                if local.publish_title_refresh(&request, next) {
+                    if let Some((_, window_id, _)) = mux.resolve_pane_id(request.pane_id) {
+                        windows.insert(window_id);
+                    }
+                }
+            }
+            for window_id in windows {
+                mux.notify(MuxNotification::WindowInvalidated(window_id));
+            }
         })
+        .detach();
     }
 }
 
@@ -183,9 +295,7 @@ pub struct LocalPane {
     writer: Mutex<Box<dyn Write + Send>>,
     domain_id: DomainId,
     tmux_domain: Mutex<Option<Arc<TmuxDomainState>>>,
-    proc_list: Arc<Mutex<Option<CachedProcInfo>>>,
-    #[cfg(windows)]
-    proc_list_updating: Arc<AtomicBool>,
+    proc_list: Mutex<Option<CachedProcInfo>>,
     #[cfg(unix)]
     leader: Arc<Mutex<Option<CachedLeaderInfo>>>,
     command_description: String,
@@ -504,18 +614,24 @@ impl Pane for LocalPane {
 
     fn get_title(&self) -> String {
         let title = self.terminal.lock().get_title().to_string();
-        // If the title is the default pane title, then try to spice
-        // things up a bit by returning the process basename instead
-        if title == "wezterm" {
-            if let Some(proc_name) = self.get_foreground_process_name(CachePolicy::AllowStale) {
-                let proc_name = std::path::Path::new(&proc_name);
-                if let Some(name) = proc_name.file_name() {
-                    return name.to_string_lossy().to_string();
-                }
-            }
-        }
+        // Callers such as the mux server and Lua have no way to learn that a
+        // background refresh completed, so give them an up to date name.
+        self.resolve_title(title, None)
+    }
 
-        title
+    fn get_title_info(&self, context: &PaneTitleContext) -> PaneTitleInfo {
+        let mut info = {
+            let terminal = self.terminal.lock();
+            PaneTitleInfo {
+                title: terminal.get_title().to_string(),
+                has_unseen_output: terminal.has_unseen_output(),
+                user_vars: terminal.user_vars().clone(),
+                progress: terminal.get_progress(),
+            }
+        };
+        // Looking up the foreground process must not hold the terminal lock.
+        info.title = self.resolve_title(info.title, Some(context));
+        info
     }
 
     fn get_progress(&self) -> Progress {
@@ -1059,6 +1175,25 @@ fn split_child(
 }
 
 impl LocalPane {
+    fn resolve_title(&self, title: String, _context: Option<&PaneTitleContext>) -> String {
+        // Prefer the process basename to the default pane title.
+        if title == "wezterm" {
+            #[cfg(windows)]
+            if let Some(info) = self.divine_process_list_with(CachePolicy::AllowStale, _context) {
+                if !info.foreground.name.is_empty() {
+                    return info.foreground.name.clone();
+                }
+            }
+            #[cfg(not(windows))]
+            if let Some(proc_name) = self.get_foreground_process_name(CachePolicy::AllowStale) {
+                if let Some(name) = std::path::Path::new(&proc_name).file_name() {
+                    return name.to_string_lossy().to_string();
+                }
+            }
+        }
+        title
+    }
+
     pub fn new(
         pane_id: PaneId,
         mut terminal: Terminal,
@@ -1089,9 +1224,7 @@ impl LocalPane {
             writer: Mutex::new(writer),
             domain_id,
             tmux_domain: Mutex::new(None),
-            proc_list: Arc::new(Mutex::new(None)),
-            #[cfg(windows)]
-            proc_list_updating: Arc::new(AtomicBool::new(false)),
+            proc_list: Mutex::new(None),
             #[cfg(unix)]
             leader: Arc::new(Mutex::new(None)),
             command_description,
@@ -1147,44 +1280,66 @@ impl LocalPane {
         &self,
         policy: CachePolicy,
     ) -> Option<MappedMutexGuard<'_, CachedProcInfo>> {
-        if let ProcessState::Running { pid: Some(pid), .. } = &*self.process.lock() {
-            let pid = *pid;
-            let mut proc_list = self.proc_list.lock();
+        self.divine_process_list_with(policy, None)
+    }
 
-            match (policy, proc_list.as_ref()) {
-                (CachePolicy::AllowStale, Some(info))
-                    if info.updated.elapsed() <= PROC_LIST_CACHE_TTL => {}
+    #[cfg(windows)]
+    fn publish_title_refresh(&self, request: &TitleRefresh, next: Option<CachedProcInfo>) -> bool {
+        let process = self.process.lock();
+        if !matches!(&*process, ProcessState::Running {
+            pid: Some(pid), child_waiter, killed: false, ..
+        } if *pid == request.pid && child_waiter.is_empty())
+        {
+            return false;
+        }
+        self.proc_list
+            .lock()
+            .as_mut()
+            .is_some_and(|info| info.accept_refresh(request, next))
+    }
+
+    fn divine_process_list_with(
+        &self,
+        policy: CachePolicy,
+        _titles: Option<&PaneTitleContext>,
+    ) -> Option<MappedMutexGuard<'_, CachedProcInfo>> {
+        if let ProcessState::Running { pid: Some(pid), .. } = &*self.process.lock() {
+            let mut proc_list = self.proc_list.lock();
+            let expired = policy == CachePolicy::FetchImmediate
+                || proc_list
+                    .as_ref()
+                    .map(|info| info.updated.elapsed() > PROC_LIST_CACHE_TTL)
+                    .unwrap_or(true);
+
+            if expired {
                 #[cfg(windows)]
-                (CachePolicy::AllowStale, Some(info)) => {
-                    // Taking the snapshot is slow on Windows; serve the stale
-                    // data and refresh off the calling (GUI) thread.
-                    if !self.proc_list_updating.swap(true, Ordering::AcqRel) {
-                        let previous_update = info.updated;
-                        let proc_list = Arc::clone(&self.proc_list);
-                        let updating = Arc::clone(&self.proc_list_updating);
-                        struct ResetUpdating(Arc<AtomicBool>);
-                        impl Drop for ResetUpdating {
-                            fn drop(&mut self) {
-                                self.0.store(false, Ordering::Release);
-                            }
-                        }
-                        let guard = ResetUpdating(updating);
-                        if let Err(err) = std::thread::Builder::new().spawn(move || {
-                            let _guard = guard;
-                            if let Some(refreshed) = CachedProcInfo::fetch(pid) {
-                                if let Some(current) = proc_list.lock().as_mut() {
-                                    current.apply_refresh(previous_update, refreshed);
-                                }
-                            }
-                        }) {
-                            log::warn!("Unable to refresh process list: {err}");
-                        }
+                if let (CachePolicy::AllowStale, Some(context), Some(info)) =
+                    (policy, _titles, proc_list.as_mut())
+                {
+                    if info.root.start_time != 0 {
+                        info.queue_refresh(self.pane_id, context);
+                        return Some(MutexGuard::map(proc_list, |info| info.as_mut().unwrap()));
                     }
                 }
-                _ => {
-                    log::trace!("Refreshing process list synchronously");
-                    proc_list.replace(CachedProcInfo::fetch(pid)?);
+
+                // First use and standalone titles need a real name. An immediate
+                // lookup must bypass even a snapshot taken earlier in this batch.
+                #[cfg(windows)]
+                let root = match (policy, _titles) {
+                    (CachePolicy::AllowStale, Some(context)) => {
+                        context.processes.with_root_pid(*pid)
+                    }
+                    _ => LocalProcessInfo::with_root_pid(*pid),
+                }?;
+                #[cfg(not(windows))]
+                let root = LocalProcessInfo::with_root_pid(*pid)?;
+                let next = CachedProcInfo::new(root);
+                #[cfg(windows)]
+                if let Some(previous) = proc_list.as_ref() {
+                    previous.note_sync_refresh(&next);
                 }
+                proc_list.replace(next);
+                log::trace!("CachedProcInfo updated");
             }
 
             return Some(MutexGuard::map(proc_list, |info| info.as_mut().unwrap()));
@@ -1194,33 +1349,22 @@ impl LocalPane {
 
     #[allow(dead_code)]
     fn divine_foreground_process(&self, policy: CachePolicy) -> Option<LocalProcessInfo> {
-        if let Some(info) = self.divine_process_list(policy) {
-            Some(info.foreground.clone())
-        } else {
-            None
+        #[cfg(windows)]
+        if policy == CachePolicy::AllowStale && promise::spawn::is_scheduler_configured() {
+            // A standalone process lookup can share the title refresh ticket.
+            // Release the cache lock before submitting the one-pane batch.
+            let context = PaneTitleContext::default();
+            let foreground = self
+                .divine_process_list_with(policy, Some(&context))?
+                .foreground
+                .clone();
+            context.submit_refreshes();
+            return Some(foreground);
         }
+
+        self.divine_process_list(policy)
+            .map(|info| info.foreground.clone())
     }
-}
-
-#[cfg(all(test, windows))]
-#[test]
-fn background_refresh_cannot_overwrite_an_immediate_lookup() {
-    let root = LocalProcessInfo::with_root_pid(std::process::id()).unwrap();
-    let snapshot = |updated| CachedProcInfo {
-        root: root.clone(),
-        foreground: root.clone(),
-        updated,
-    };
-    let expired = Instant::now();
-    let immediate = expired + PROC_LIST_CACHE_TTL + Duration::from_secs(1);
-    let completion = immediate + Duration::from_millis(1);
-    let mut entry = snapshot(immediate);
-
-    // Finishing later doesn't mean the worker saw a newer process list.
-    entry.apply_refresh(expired, snapshot(completion));
-    assert_eq!(entry.updated, immediate);
-    entry.apply_refresh(immediate, snapshot(completion));
-    assert_eq!(entry.updated, completion);
 }
 
 impl Drop for LocalPane {
@@ -1230,5 +1374,252 @@ impl Drop for LocalPane {
         if let ProcessState::Running { signaller, .. } = &mut *self.process.lock() {
             let _ = signaller.kill();
         }
+    }
+}
+
+#[cfg(all(windows, test))]
+mod title_refresh_tests {
+    use super::*;
+
+    // SimpleExecutor replaces the process-wide scheduler, so the tests that
+    // use one must not overlap.
+    static EXECUTOR_LOCK: Mutex<()> = Mutex::new(());
+
+    fn info(name: &str, start_time: u64) -> CachedProcInfo {
+        CachedProcInfo::new(LocalProcessInfo {
+            pid: std::process::id(),
+            ppid: 1,
+            name: name.into(),
+            start_time,
+            executable: Default::default(),
+            argv: vec![],
+            cwd: Default::default(),
+            status: procinfo::LocalProcessStatus::Run,
+            children: HashMap::new(),
+            console: 1,
+        })
+    }
+
+    #[test]
+    fn title_fields_share_the_pending_lookup() {
+        let _lock = EXECUTOR_LOCK.lock();
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let pane = test_pane();
+        let mut expired = info("old.exe", 1);
+        expired.foreground.executable = r"C:\old.exe".into();
+        expired.foreground.cwd = r"C:\old".into();
+        expired.updated = Instant::now() - PROC_LIST_CACHE_TTL * 2;
+        pane.proc_list.lock().replace(expired);
+
+        let context = PaneTitleContext::default();
+        assert_eq!(pane.get_title_info(&context).title, "old.exe");
+        let request = context.pending.borrow_mut().pop().unwrap();
+        assert_eq!(
+            pane.get_foreground_process_name(CachePolicy::AllowStale)
+                .as_deref(),
+            Some(r"C:\old.exe")
+        );
+        assert_eq!(
+            pane.get_current_working_dir(CachePolicy::AllowStale),
+            Url::from_directory_path(r"C:\old").ok()
+        );
+        let next = info("new.exe", 1);
+        assert!(pane.publish_title_refresh(&request, Some(next)));
+        assert_eq!(pane.get_title(), "new.exe");
+    }
+
+    #[test]
+    fn coalesce_retry_and_discard_obsolete_refreshes() {
+        let context = PaneTitleContext::default();
+        let mut cached = info("old", 1);
+        cached.queue_refresh(5, &context);
+        cached.queue_refresh(5, &context);
+        assert_eq!(context.pending.borrow().len(), 1);
+        context.pending.borrow_mut().clear();
+        cached.queue_refresh(5, &context);
+        let req = context.pending.borrow_mut().pop().unwrap();
+        assert!(!cached.accept_refresh(&req, Some(info("reused", 2))));
+        assert_eq!(cached.foreground.name, "old");
+        assert!(cached.accept_refresh(&req, Some(info("new", 1))));
+        assert!(!cached.accept_refresh(&req, Some(info("late", 1))));
+        assert_eq!(cached.foreground.name, "new");
+        cached.queue_refresh(5, &context);
+        let req = context.pending.borrow_mut().pop().unwrap();
+        assert!(!cached.accept_refresh(&req, Some(info("new", 1))));
+        cached.queue_refresh(5, &context);
+        let req = context.pending.borrow_mut().pop().unwrap();
+        let sync = info("sync", 1);
+        cached.note_sync_refresh(&sync);
+        cached = sync;
+        assert!(cached.accept_refresh(&req, Some(info("async", 1))));
+        assert!(!cached.accept_refresh(&req, None));
+        assert_eq!(cached.foreground.name, "sync");
+    }
+
+    #[test]
+    fn changed_path_or_cwd_with_the_same_process_name_invalidates_titles() {
+        for change_path in [true, false] {
+            let mut cached = info("same.exe", 1);
+            let context = PaneTitleContext::default();
+            cached.queue_refresh(5, &context);
+            let request = context.pending.borrow_mut().pop().unwrap();
+            let mut next = info("same.exe", 1);
+            if change_path {
+                next.foreground.executable = r"C:\new\same.exe".into();
+            } else {
+                next.foreground.cwd = r"C:\new".into();
+            }
+            assert!(cached.accept_refresh(&request, Some(next)));
+        }
+    }
+
+    #[test]
+    fn formatter_changes_are_reported_even_when_the_worker_misses_the_process() {
+        let context = PaneTitleContext::default();
+        for change in ["none", "cwd", "path", "reused"] {
+            let mut cached = info("same.exe", 1);
+            cached.queue_refresh(5, &context);
+            let req = context.pending.borrow_mut().pop().unwrap();
+            let mut next = info("same.exe", 1);
+            match change {
+                "cwd" => next.foreground.cwd = r"C:\new".into(),
+                "path" => next.foreground.executable = r"C:\new\same.exe".into(),
+                "reused" => {
+                    next.root.start_time = 2;
+                    next.foreground.name = "unrelated.exe".into();
+                }
+                _ => {}
+            }
+            cached.note_sync_refresh(&next);
+            cached = next;
+            assert_eq!(
+                cached.accept_refresh(&req, None),
+                matches!(change, "cwd" | "path")
+            );
+        }
+    }
+
+    #[derive(Debug)]
+    struct TestTermConfig;
+    impl TerminalConfiguration for TestTermConfig {
+        fn color_palette(&self) -> ColorPalette {
+            ColorPalette::default()
+        }
+    }
+
+    #[derive(Debug)]
+    struct FakeKiller;
+    impl ChildKiller for FakeKiller {
+        fn kill(&mut self) -> IoResult<()> {
+            Ok(())
+        }
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(FakeKiller)
+        }
+    }
+
+    struct FakePty;
+    impl MasterPty for FakePty {
+        fn resize(&self, _: PtySize) -> Result<(), Error> {
+            Ok(())
+        }
+        fn get_size(&self) -> Result<PtySize, Error> {
+            Ok(PtySize::default())
+        }
+        fn try_clone_reader(&self) -> Result<Box<dyn std::io::Read + Send>, Error> {
+            Ok(Box::new(std::io::empty()))
+        }
+        fn take_writer(&self) -> Result<Box<dyn Write + Send>, Error> {
+            Ok(Box::new(std::io::sink()))
+        }
+    }
+
+    // Use a live PID for process lookups without spawning a child waiter
+    // or depending on a global Mux to handle child termination.
+    fn test_pane() -> LocalPane {
+        LocalPane {
+            pane_id: 5,
+            terminal: Mutex::new(Terminal::new(
+                TerminalSize::default(),
+                Arc::new(TestTermConfig),
+                "WezTerm",
+                "test",
+                Box::new(std::io::sink()),
+            )),
+            process: Mutex::new(ProcessState::Running {
+                child_waiter: bounded(1).1,
+                pid: Some(std::process::id()),
+                signaller: Box::new(FakeKiller),
+                killed: false,
+            }),
+            pty: Mutex::new(Box::new(FakePty)),
+            writer: Mutex::new(Box::new(std::io::sink())),
+            domain_id: 0,
+            tmux_domain: Mutex::new(None),
+            proc_list: Mutex::new(None),
+            command_description: String::new(),
+        }
+    }
+
+    fn pane_with_expired_name() -> LocalPane {
+        let pane = test_pane();
+        // The Windows process API skips the test runner's own start time.
+        // Give the cached process a known start time to permit deferred refresh.
+        let mut expired = info("expired", 1);
+        expired.updated = Instant::now() - PROC_LIST_CACHE_TTL * 2;
+        pane.proc_list.lock().replace(expired);
+        pane
+    }
+
+    #[test]
+    fn background_refresh_cannot_overwrite_an_immediate_lookup() {
+        let pane = pane_with_expired_name();
+        let context = PaneTitleContext::default();
+        pane.get_title_info(&context);
+        let request = context.pending.borrow_mut().pop().unwrap();
+
+        let fresh = pane
+            .divine_process_list(CachePolicy::FetchImmediate)
+            .unwrap();
+        // Match the current PID and start time so only the old ticket is invalid.
+        let mut late = CachedProcInfo::new(fresh.root.clone());
+        let name = fresh.foreground.name.clone();
+        drop(fresh);
+        late.foreground.name = "late".into();
+        assert!(!pane.publish_title_refresh(&request, Some(late)));
+        assert_eq!(
+            pane.proc_list.lock().as_ref().unwrap().foreground.name,
+            name
+        );
+    }
+
+    #[test]
+    fn foreground_and_title_lookups_share_one_pending_refresh() {
+        let _lock = EXECUTOR_LOCK.lock();
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let pane = pane_with_expired_name();
+        let foreground = pane
+            .get_foreground_process_info(CachePolicy::AllowStale)
+            .unwrap();
+        assert_eq!(foreground.name, "expired");
+
+        // The standalone request is queued but the executor hasn't run it yet.
+        let context = PaneTitleContext::default();
+        assert_eq!(pane.get_title_info(&context).title, "expired");
+        assert!(context.pending.borrow().is_empty());
+    }
+
+    #[test]
+    fn only_title_info_returns_expired_names() {
+        let pane = pane_with_expired_name();
+        let context = PaneTitleContext::default();
+        assert_eq!(pane.get_title_info(&context).title, "expired");
+        assert_eq!(context.pending.take().len(), 1);
+
+        let title = pane.get_title();
+        assert_ne!(title, "expired");
+        assert_ne!(title, "wezterm");
+        assert_eq!(pane.get_title_info(&context).title, title);
+        assert!(context.pending.borrow().is_empty());
     }
 }
