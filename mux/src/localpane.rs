@@ -1381,10 +1381,6 @@ impl Drop for LocalPane {
 mod title_refresh_tests {
     use super::*;
 
-    // SimpleExecutor replaces the process-wide scheduler, so the tests that
-    // use one must not overlap.
-    static EXECUTOR_LOCK: Mutex<()> = Mutex::new(());
-
     fn info(name: &str, start_time: u64) -> CachedProcInfo {
         CachedProcInfo::new(LocalProcessInfo {
             pid: std::process::id(),
@@ -1402,7 +1398,7 @@ mod title_refresh_tests {
 
     #[test]
     fn title_fields_share_the_pending_lookup() {
-        let _lock = EXECUTOR_LOCK.lock();
+        let _lock = crate::test::TEST_LOCK.lock();
         let _executor = promise::spawn::SimpleExecutor::new();
         let pane = test_pane();
         let mut expired = info("old.exe", 1);
@@ -1626,7 +1622,7 @@ mod title_refresh_tests {
 
     #[test]
     fn foreground_and_title_lookups_share_one_pending_refresh() {
-        let _lock = EXECUTOR_LOCK.lock();
+        let _lock = crate::test::TEST_LOCK.lock();
         let _executor = promise::spawn::SimpleExecutor::new();
         let pane = pane_with_expired_name();
         let foreground = pane
