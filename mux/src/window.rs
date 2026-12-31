@@ -313,6 +313,8 @@ mod tests {
 
     #[test]
     fn removing_active_tab_by_id_invalidates_window() {
+        // Other tests replace and shut down the process-wide Mux
+        let _lock = crate::test::TEST_LOCK.lock();
         let mux = Arc::new(Mux::new(None));
         Mux::set_mux(&mux);
         let _guard = MuxGuard;
