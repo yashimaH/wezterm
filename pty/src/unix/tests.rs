@@ -1,7 +1,7 @@
 use std::convert::TryFrom;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -101,27 +101,27 @@ fn high_fd_target() -> RawFd {
 
 #[test]
 fn pty_spawn_does_not_inherit_extra_descriptors() {
-    let (path, file) = TestFile::create(b"");
+    let (_path, file) = TestFile::create(b"");
     // Place the leaked descriptor well above the low numbers so the
     // non-close_range fallback must reach the highest open descriptor.
     let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, high_fd_target()) };
     assert!(fd >= 3, "{}", io::Error::last_os_error());
     let _leaked = unsafe { File::from_raw_fd(fd) };
-    // The child check is negated, so make sure `/dev/fd/N` would identify an
-    // inherited descriptor; otherwise the test could pass vacuously.
-    let via_dev_fd = std::fs::metadata(format!("/dev/fd/{fd}")).unwrap();
-    let original = std::fs::metadata(&path.0).unwrap();
-    assert_eq!(
-        (via_dev_fd.dev(), via_dev_fd.ino()),
-        (original.dev(), original.ino())
-    );
+    let dev_fd = format!("/dev/fd/{fd}");
+    // The child check is negated, so make sure the shell can see an inherited
+    // descriptor; otherwise the test could pass vacuously. Check only that it
+    // exists: on macOS, stat on `/dev/fd/N` reports a different device number
+    // than stat on the file, so `test -ef` never matches.
+    assert!(std::process::Command::new("/bin/sh")
+        .args(["-c", "test -e \"$1\"", "sh", &dev_fd])
+        .status()
+        .unwrap()
+        .success());
     let pty = UnixPtySystem::default()
         .openpty(PtySize::default())
         .unwrap();
     let mut command = CommandBuilder::new("/bin/sh");
-    command.args(["-c", "! test \"$1\" -ef \"$2\"", "sh"]);
-    command.arg(format!("/dev/fd/{fd}"));
-    command.arg(&path.0);
+    command.args(["-c", "! test -e \"$1\"", "sh", &dev_fd]);
     // The default is $HOME, which does not exist in the Nix build sandbox
     command.cwd("/");
 
