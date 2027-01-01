@@ -224,19 +224,132 @@ fn poll_for_input(rx: &FileDescriptor, deadline: Instant) -> PollResult {
     }
 }
 
+/// The parsed output of a pane that is waiting to be applied to its terminal
+struct PendingOutput<'a> {
+    pane: &'a Weak<dyn Pane>,
+    dead: &'a Arc<AtomicBool>,
+    actions: Vec<Action>,
+    /// How many bytes of output `actions` stands for
+    size: usize,
+    /// Set while a synchronized update (DEC private mode 2026) is open
+    hold: bool,
+    hold_deadline: Option<Instant>,
+    hold_timeout: Duration,
+    kitty_state_pending: bool,
+}
+
+impl PendingOutput<'_> {
+    /// Sends everything that is pending to the terminal
+    fn flush(&mut self) {
+        if !self.actions.is_empty() {
+            send_actions_to_mux(self.pane, self.dead, std::mem::take(&mut self.actions));
+            self.size = 0;
+        }
+    }
+
+    fn release(&mut self) {
+        self.hold = false;
+        self.hold_deadline = None;
+    }
+
+    /// The parser calls this for every single character, so it has to stay
+    /// small enough to be inlined there
+    #[inline]
+    fn push(&mut self, action: Action) {
+        if matches!(action, Action::Print(_)) {
+            action.append_to(&mut self.actions);
+        } else {
+            self.push_control(action);
+        }
+    }
+
+    /// Handles everything other than `Action::Print`.
+    /// Kept out of line so that it doesn't weigh down `push`.
+    #[inline(never)]
+    fn push_control(&mut self, action: Action) {
+        if self.hold && is_passthrough_query(&action, self.kitty_state_pending) {
+            // Only the query is sent; the held actions stay
+            // pending, so size is left alone
+            send_actions_to_mux(self.pane, self.dead, vec![action]);
+            return;
+        }
+        let mut flush = false;
+        match &action {
+            Action::CSI(CSI::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(
+                DecPrivateModeCode::SynchronizedOutput,
+            )))) => {
+                // Synchronized output frame started:
+                // => We hold off ~all actions that applies changes to the terminal.
+                // Setting the mode while it is already active is
+                // idempotent: the update keeps its original
+                // deadline and the frame held so far stays held
+                if !self.hold {
+                    self.hold = true;
+                    self.kitty_state_pending = false;
+                    self.hold_deadline = Some(Instant::now() + self.hold_timeout);
+
+                    // => We also flush prior actions
+                    flush = true;
+                }
+            }
+            Action::CSI(CSI::Mode(Mode::ResetDecPrivateMode(DecPrivateMode::Code(
+                DecPrivateModeCode::SynchronizedOutput,
+            ))))
+            | Action::Esc(Esc::Code(EscCode::FullReset)) => {
+                // Synchronized output frame ended:
+                // => We flush out all pending actions to the terminal.
+                self.release();
+                flush = true;
+            }
+            Action::CSI(CSI::Keyboard(
+                Keyboard::SetKittyState { .. }
+                | Keyboard::PushKittyState { .. }
+                | Keyboard::PopKittyState(_),
+            )) => self.kitty_state_pending = true,
+            Action::CSI(CSI::Mode(
+                Mode::SetDecPrivateMode(DecPrivateMode::Code(code))
+                | Mode::ResetDecPrivateMode(DecPrivateMode::Code(code)),
+            )) => {
+                if matches!(
+                    code,
+                    DecPrivateModeCode::EnableAlternateScreen
+                        | DecPrivateModeCode::OptEnableAlternateScreen
+                        | DecPrivateModeCode::ClearAndEnableAlternateScreen
+                ) {
+                    self.kitty_state_pending = true;
+                }
+            }
+            Action::CSI(CSI::Device(dev)) if matches!(**dev, Device::SoftReset) => {
+                // Soft reset requested
+                self.release();
+                flush = true;
+            }
+            _ => {}
+        }
+        action.append_to(&mut self.actions);
+        if flush {
+            self.flush();
+        }
+    }
+}
+
 /// This is the parsing loop for the given pane.
 /// It reads all data sent to `rx` (from pane PTY) and handles all terminal events for this pane.
 fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: FileDescriptor) {
     let mut buf = vec![0; configuration().mux_output_parser_buffer_size];
     let mut parser = termwiz::escape::parser::Parser::new();
-    let mut actions = vec![];
-    let mut hold = false;
-    let mut kitty_state_pending = false;
-    let mut action_size = 0;
     let mut delay = Duration::from_millis(configuration().mux_output_parser_coalesce_delay_ms);
     let mut deadline = None;
-    let mut hold_timeout = hold_timeout_from(&configuration());
-    let mut hold_deadline: Option<Instant> = None;
+    let mut pending = PendingOutput {
+        pane: &pane,
+        dead,
+        actions: vec![],
+        size: 0,
+        hold: false,
+        hold_deadline: None,
+        hold_timeout: hold_timeout_from(&configuration()),
+        kitty_state_pending: false,
+    };
 
     loop {
         // While a synchronized update is open, output is held until it
@@ -245,11 +358,11 @@ fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: Fil
         // accumulated too much data, pause for a short while to increase
         // the chances that we coalesce a full "frame" from an unoptimized
         // TUI program. With nothing pending, just block on the next read
-        let send_at = if hold {
-            hold_deadline
-        } else if actions.is_empty() {
+        let send_at = if pending.hold {
+            pending.hold_deadline
+        } else if pending.actions.is_empty() {
             None
-        } else if action_size >= buf.len() {
+        } else if pending.size >= buf.len() {
             Some(Instant::now())
         } else {
             Some(*deadline.get_or_insert_with(|| Instant::now() + delay))
@@ -268,13 +381,9 @@ fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: Fil
                 }
             };
             if due {
-                hold = false;
-                hold_deadline = None;
+                pending.release();
                 deadline = None;
-                if !actions.is_empty() {
-                    send_actions_to_mux(&pane, &dead, std::mem::take(&mut actions));
-                    action_size = 0;
-                }
+                pending.flush();
                 continue;
             }
         }
@@ -289,81 +398,13 @@ fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: Fil
                 break;
             }
             Ok(size) => {
-                parser.parse(&buf[0..size], |action| {
-                    if hold && is_passthrough_query(&action, kitty_state_pending) {
-                        // Only the query is sent; the held actions stay
-                        // pending, so action_size is left alone
-                        send_actions_to_mux(&pane, &dead, vec![action]);
-                        return;
-                    }
-                    let mut flush = false;
-                    match &action {
-                        Action::CSI(CSI::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(
-                            DecPrivateModeCode::SynchronizedOutput,
-                        )))) => {
-                            // Synchronized output frame started:
-                            // => We hold off ~all actions that applies changes to the terminal.
-                            // Setting the mode while it is already active is
-                            // idempotent: the update keeps its original
-                            // deadline and the frame held so far stays held
-                            if !hold {
-                                hold = true;
-                                kitty_state_pending = false;
-                                hold_deadline = Some(Instant::now() + hold_timeout);
-
-                                // => We also flush prior actions
-                                flush = true;
-                            }
-                        }
-                        Action::CSI(CSI::Mode(Mode::ResetDecPrivateMode(
-                            DecPrivateMode::Code(DecPrivateModeCode::SynchronizedOutput),
-                        )))
-                        | Action::Esc(Esc::Code(EscCode::FullReset)) => {
-                            // Synchronized output frame ended:
-                            // => We flush out all pending actions to the terminal.
-                            hold = false;
-                            hold_deadline = None;
-                            flush = true;
-                        }
-                        Action::CSI(CSI::Keyboard(
-                            Keyboard::SetKittyState { .. }
-                            | Keyboard::PushKittyState { .. }
-                            | Keyboard::PopKittyState(_),
-                        )) => kitty_state_pending = true,
-                        Action::CSI(CSI::Mode(
-                            Mode::SetDecPrivateMode(DecPrivateMode::Code(code))
-                            | Mode::ResetDecPrivateMode(DecPrivateMode::Code(code)),
-                        )) => {
-                            if matches!(
-                                code,
-                                DecPrivateModeCode::EnableAlternateScreen
-                                    | DecPrivateModeCode::OptEnableAlternateScreen
-                                    | DecPrivateModeCode::ClearAndEnableAlternateScreen
-                            ) {
-                                kitty_state_pending = true;
-                            }
-                        }
-                        Action::CSI(CSI::Device(dev)) if matches!(**dev, Device::SoftReset) => {
-                            // Soft reset requested
-                            hold = false;
-                            hold_deadline = None;
-                            flush = true;
-                        }
-                        _ => {}
-                    };
-                    action.append_to(&mut actions);
-
-                    if flush && !actions.is_empty() {
-                        send_actions_to_mux(&pane, &dead, std::mem::take(&mut actions));
-                        action_size = 0;
-                    }
-                });
-                action_size += size;
+                parser.parse(&buf[0..size], |action| pending.push(action));
+                pending.size += size;
 
                 let config = configuration();
                 buf.resize(config.mux_output_parser_buffer_size, 0);
                 delay = Duration::from_millis(config.mux_output_parser_coalesce_delay_ms);
-                hold_timeout = hold_timeout_from(&config);
+                pending.hold_timeout = hold_timeout_from(&config);
             }
         }
     }
@@ -372,9 +413,7 @@ fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: Fil
     // to be displayed before we return from here; this is important
     // for very short lived commands so that we don't forget to
     // display what they displayed.
-    if !actions.is_empty() {
-        send_actions_to_mux(&pane, &dead, std::mem::take(&mut actions));
-    }
+    pending.flush();
 }
 
 fn set_socket_buffer(fd: &mut FileDescriptor, option: i32, size: usize) -> anyhow::Result<()> {
