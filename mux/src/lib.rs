@@ -198,9 +198,13 @@ enum PollResult {
 /// Waits until `rx` has data to read or `deadline` passes
 fn poll_for_input(rx: &FileDescriptor, deadline: Instant) -> PollResult {
     loop {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        // On Windows, Instant treats times within its resolution as equal, so a
+        // deadline of `now` yields zero rather than None. Polling would then
+        // report pending input as Ready and the caller would never flush.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return PollResult::TimedOut;
-        };
+        }
         let mut pfd = [pollfd {
             fd: rx.as_socket_descriptor(),
             events: POLLIN,
