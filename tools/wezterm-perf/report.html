@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WezTerm 性能レポート</title>
+<style>
+:root { color-scheme:light; --ink:#13283f; --muted:#526880; --line:#dbe4ed; --a:#5265c9; --b:#007d73; --red:#ae3d27 }
+* { box-sizing:border-box }
+body { margin:0; background:#f3f6fa; color:var(--ink); font:14px/1.6 system-ui,"Yu Gothic UI",sans-serif; font-variant-numeric:tabular-nums }
+main,.wrap { max-width:1380px; margin:auto; padding:0 clamp(16px,4vw,60px) }
+header { background:#10273e; color:white; padding:30px 0 32px; border-top:4px solid #41d6b6 }
+h1,h2,h3,p { margin:0 }
+h1 { font-size:clamp(24px,3vw,32px); letter-spacing:.025em; margin:6px 0 }
+h2 { font-size:19px }
+h3 { font-size:15px; margin:12px 0 6px }
+header p { color:#c6d8e8 }
+.tag { font:600 12px ui-monospace,monospace; letter-spacing:.14em; color:#60e7cb }
+.row { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap }
+.pill { padding:5px 12px; border-radius:20px; font-weight:600; background:#20445a; color:#99f7df }
+section,details { padding:22px; margin:20px 0; background:white; border:1px solid var(--line); border-radius:14px; box-shadow:0 2px 5px #19345206 }
+summary { cursor:pointer; font-weight:650 }
+small,.hint { color:var(--muted); font-size:12px }
+b,strong { font-weight:650 }
+button,select { color:var(--ink); border:1px solid #c2cfdd; border-radius:7px; padding:7px 10px; background:white; font:inherit; cursor:pointer }
+button:hover,select:hover { border-color:var(--b); color:var(--b) }
+label { font-size:13px; color:var(--muted); white-space:nowrap }
+.scroll { overflow-x:auto; margin-top:14px }
+table { width:100%; border-spacing:0; font-size:13px; text-align:right; white-space:nowrap }
+th,td { padding:10px 11px; border-bottom:1px solid #e5ecf3 }
+th { color:var(--muted); background:#f5f8fc; font-size:12px }
+td:first-child,th:first-child { text-align:left }
+tr:last-child td { border:0 }
+tr:hover td { background:#f6fafc }
+tr.active td { background:#eaf8f6 }
+td button { padding:0; border:0; background:transparent; font-weight:600; text-decoration:underline; text-decoration-color:#c6d5e0; text-underline-offset:4px }
+.grid { display:grid; gap:18px; grid-template-columns:repeat(auto-fit,minmax(min(100%,350px),1fr)); margin-top:14px }
+.plot { background:#f7f9fc; padding:16px; border:1px solid #e5ebf2; border-radius:10px }
+.bar { display:grid; gap:10px; grid-template-columns:78px 1fr 74px; align-items:center; font-size:12px; padding-top:10px }
+.track { display:grid; gap:3px }
+.track i { height:9px; border-radius:0 4px 4px 0; display:block }
+.num { text-align:right; line-height:1.3 }
+.baseline { color:var(--a) }
+.candidate,.down { color:var(--b) }
+.up,.bad { color:var(--red) }
+.note { border-left:3px solid #e3a031; background:#fff8ea; color:#774718; padding:10px 14px; margin:16px 0 }
+.legend { display:inline-flex; align-items:center; gap:8px; font-weight:600 }
+.dot { display:inline-block; width:10px; height:10px; border-radius:3px; background:currentColor }
+code,pre { overflow-wrap:anywhere; white-space:pre-wrap; font-size:12px }
+pre { line-height:1.5 }
+footer { margin:18px 0 32px }
+svg { width:100%; height:auto; display:block; margin-top:10px }
+#detail { scroll-margin-top:12px }
+@media(max-width:680px) { section,details { padding:14px } label { white-space:normal } }
+</style>
+</head>
+<body>
+<header><div class="wrap">
+<div class="row"><span class="tag">&gt;_ WEZTERM &nbsp; / &nbsp; GUI BENCHMARK</span><span id="count" class="pill"></span></div>
+<h1>WezTerm 性能レポート</h1>
+<p id="meta"></p>
+</div></header>
+<main>
+<noscript>このレポートの表示には JavaScript が必要である。</noscript>
+<div id="warnings"></div>
+<section id="scale">
+<div class="row"><h2>負荷と性能の関係</h2>
+<div class="row"><label>操作 <select id="operation"></select></label>
+<label>指標 <select id="metric">
+<option value="speed">所要時間 / 遅延 (ms)</option><option value="private">Private Bytes (MiB)</option>
+<option value="rss">Working Set (MiB)</option><option value="cpu">CPU (%)</option>
+<option value="peak_private">最大 Private Bytes (MiB)</option>
+<option value="spans_p50">操作 p50 (ms)</option><option value="timers_p95">タイマー超過 p95 (ms)</option>
+<option value="per_second">処理量 / 秒</option>
+<option value="paints_p50">描画 p50 (ms)</option><option value="paints_p95">描画 p95 (ms)</option>
+<option value="growth">計測中の Private 増加 (MiB)</option>
+<option value="growth_peak">計測中の Private 最大増加 (MiB)</option>
+</select></label></div></div>
+<div id="legends" class="row"></div>
+<div id="bars" class="grid"></div>
+<p id="barNote" class="hint"></p>
+</section>
+<section>
+<div class="row"><h2>条件別の結果 <small id="visible"></small></h2>
+<div class="row"><label>絞り込み <select id="filter"></select></label>
+<label>並び順 <select id="sort">
+<option value="index">計測順</option><option value="private">Private Bytes 順</option>
+<option value="cpu">CPU 順</option>
+</select></label></div></div>
+<p class="hint">操作名を選ぶと各試行の値とメモリ推移を表示する。時間は ms、メモリは MiB。複数試行は中央値。</p>
+<div class="scroll"><table id="results"></table></div>
+</section>
+<section id="detail" tabindex="-1"></section>
+<details><summary>実行環境と測定方法</summary>
+<div id="environment"></div>
+<h3>測定区間</h3>
+<ul>
+<li>起動はプロセス生成直前から Python 子プロセスの準備完了を Lua が確認し、計測側が検知するまで。</li>
+<li>出力は開始指示から全ペインの終端マーカー検出まで。約 10 ms 間隔で画面データを確認する。TUI は 24 行の書き換え命令を 1 更新とする。</li>
+<li>A から F は 50 ms タイマーの超過時間を測る。A と B は 100 行、C から F は上限 + 100 行を各タブへ送る。D と E は先頭以外のタブで出力を続ける。E と F はタブ名を隠す。</li>
+<li>切り替えとタイトル更新は要求から対応する format-window-title まで。幅変更は要求から指定幅の window-resized まで。画面に描画されるまでの時間や入力遅延は測っていない。</li>
+<li>入力応答はキー入力の送信から、子プロセスの返答を GUI がイベントとして受け取るまで。設定の再適用は上書き要求から window-config-reloaded まで。タブの開閉は生成要求から、履歴を満たして終了したタブが閉じるまで。</li>
+<li>描画時間は計測区間内の paint_impl の処理時間。画面に表示されるまでの時間は含まない。</li>
+<li>p95 は各試行の標本を昇順に並べ、標本数の 95% を切り上げた順位の値。待ち時間やタイマー超過が大きいほど応答が遅い。</li>
+<li>GUI 単体の値を示す。Private Bytes と Working Set は処理完了の約 0.5 秒後、最大値は起動から採取まで。増加は準備完了からの差。履歴の確保量、履歴の消去、同期出力の保留では準備完了後に出力する。CPU は準備完了から操作終了までを対象に論理 CPU 1 個で 100% とし、0.1 秒未満は省略する。準備完了前の履歴投入は含まない。</li>
+</ul>
+</details>
+<footer class="hint">WezTerm GUI benchmark &nbsp; / &nbsp; Local report</footer>
+</main>
+<script id="data" type="application/json">{{DATA}}</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const data = JSON.parse($("data").textContent);
+const builds = ["baseline","candidate"].filter(b=>data.builds[b]);
+const compare = builds.includes("baseline");
+const settings = data.settings;
+const good = data.runs.filter(r => !r.error);
+const expected = data.cases.length * builds.length * settings.repeat;
+const escapeHTML = s => String(s).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;");
+const fmt = (v,d=1) => Number.isFinite(v) ? v.toLocaleString("ja-JP",{minimumFractionDigits:d,maximumFractionDigits:d}) : "—";
+const side = b => b === "candidate" ? "対象" : "基準";
+const label = c => ({
+  startup:"起動", ascii:"ASCII ログ", ansi:"ANSI 色付き日本語", split:"4 分割同時出力", tui:"TUI 連続更新",
+  switch:"タブ切り替え", title:c.live?"タイトル更新 (出力中)":"タイトル更新 (停止中)", resize:c.styled?"幅変更 (色付き日本語)":"幅変更",
+  echo:c.flood?"入力応答 (裏タブ無制限出力)":"入力応答 (停止中)", scroll:"履歴スクロール", styled:"色付き履歴の保持",
+  reload:"設定の再適用", churn:"タブの開閉",
+  fill:"履歴の確保量", clear:"履歴の消去", sync:"同期出力の保留", fonts:"システムフォント",
+  monitor: c.probe + " · " + ({A:"単一タブ",B:"少量の履歴",C:"履歴満杯",D:"裏タブ出力",E:"裏タブ出力 / タブ名なし",F:"履歴満杯 / タブ名なし"})[c.probe]
+})[c.kind];
+const outputCase = c => ["ascii","ansi","split"].includes(c.kind);
+const measure = c => ["monitor","styled"].includes(c.kind) ? "タイマー超過 p95" :
+  c.kind === "scroll" ? "描画 p95" : c.kind === "churn" ? "開閉 p95" :
+  c.kind === "clear" ? "消去時間" :
+  ["switch","title","resize","echo","reload"].includes(c.kind) ? "応答 p95" : "所要時間";
+function median(values) {
+  const v=values.filter(Number.isFinite).sort((a,b)=>a-b), n=v.length;
+  if (n) return (v[Math.floor(n/2)]+v[Math.floor((n-1)/2)])/2;
+}
+const rows = data.cases.map((c,index) => {
+  const row={c,index,name:label(c)};
+  for(const b of builds) {
+    const runs=good.filter(r=>r.index===index && r.build===b);
+    row[b]={count:runs.length};
+    for(const k of ["speed","private","rss","peak_private","peak_rss","cpu","per_second","spans_p50","timers_p95","paints_p50","paints_p95","growth","growth_peak"])
+      row[b][k]=median(runs.map(r=>r[k]));
+  }
+  return row;
+});
+function delta(r,k) {
+  const a=r.baseline[k], b=r.candidate[k];
+  if(r.baseline.count!==settings.repeat || r.candidate.count!==settings.repeat || !(a>0) || !Number.isFinite(b)) return null;
+  return (b/a-1)*100;
+}
+function diff(r,k) {
+  const v=delta(r,k);
+  return v===null ? "—" : '<span class="'+(v>0?"up":"down")+'">'+(v>0?"+":"")+fmt(v)+"%</span>";
+}
+function addOption(id,key,text) { $(id).add(new Option(text,key)); }
+function legend(b) {
+  const version = good.find(r=>r.build===b)?.version || data.builds[b].name;
+  return '<span class="legend '+b+'"><i class="dot"></i>'+side(b)+' &nbsp; '+escapeHTML(version)+'</span>';
+}
+$("count").textContent=good.length+" / "+expected+" 試行成功";
+$("meta").textContent=data.created.replace("T"," ")+"　·　"+rows.length+" 条件　·　各 "+settings.repeat+" 回　·　"+settings.renderer.toUpperCase()+"　·　"+settings.seconds+" 秒 / 監視区間";
+$("legends").innerHTML=builds.map(legend).join("");
+const issues=[];
+if(settings.quick) issues.push("短縮試験。動作確認用のため、性能差の判定には通常の試験を推奨する。");
+if(good.length!==expected) issues.push("失敗または未実施の試行がある。集計は成功分のみ。試行数が不足した条件の変化率は省略した。");
+if(settings.repeat===1 && compare) issues.push("各条件 1 回の比較。小さな差は実行ごとのばらつきを含む。");
+if(new Set(good.map(r=>r.renderer)).size>1) issues.push("描画方式またはドライバーが混在している。実行環境を確認すること。");
+$("warnings").innerHTML=issues.map(i=>'<div class="note">'+i+'</div>').join("");
+$("environment").innerHTML='<p>'+escapeHTML(data.platform)+' / Python '+escapeHTML(data.python)+'</p>'+builds.map(b=>{
+  const runs=good.filter(r=>r.build===b);
+  const info=[...new Set(runs.map(r=>r.width+" × "+r.height+" / "+r.dpi+" DPI / "+r.renderer))];
+  return '<h3>'+legend(b)+'</h3><p>'+escapeHTML(data.builds[b].name)+'</p><code>SHA-256 '+escapeHTML(data.builds[b].sha256)+'</code><p>'+info.map(escapeHTML).join("<br>")+'</p>';
+}).join("");
+
+// Scaling charts use the same zero-based axis across all history limits.
+const names=[...new Set(rows.map(r=>r.name))];
+addOption("filter","all","全条件");
+for(const name of names) {
+  addOption("filter",name,name);
+  addOption("operation",name,name);
+}
+const measured = rows.filter(r=>r.candidate.count>0);
+const initial = measured.find(r=>r.c.kind==="switch") || measured.find(r=>r.c.probe==="D") || measured[0] || rows[0];
+$("operation").value=initial.name;
+function bars() {
+  const group=rows.filter(r=>r.name===$("operation").value);
+  const metric=$("metric").value;
+  const valid = group.some(r=>builds.some(b=>Number.isFinite(r[b][metric])));
+  if (!valid) {
+    $("bars").innerHTML="";
+    $("barNote").textContent="この条件では選択中の指標を計測していない。";
+    return;
+  }
+  const high=Math.max(0.001,...group.flatMap(r=>builds.map(b=>r[b][metric]||0)));
+  const limits=[...new Set(group.map(r=>r.c.history))];
+  $("bars").innerHTML=limits.map(h=>{
+    const matches=group.filter(r=>r.c.history===h);
+    return '<div class="plot"><strong>履歴上限 '+fmt(h,0)+' 行 / ペイン</strong>'+matches.map(r=>{
+      const values=builds.map(b=>r[b][metric]);
+      const axis=r.c.kind==="fill"?Number(r.c.rows)+" 行表示":outputCase(r.c)?fmt(r.c.lines,0)+" 行":Number(r.c.tabs)+" タブ";
+      return '<div class="bar"><span>'+axis+'</span><div class="track">'+
+        builds.map((b,i)=>'<i class="'+b+'" style="background:currentColor;width:'+Math.max(0,100*(values[i]||0)/high)+'%"></i>').join("")+
+        '</div><div class="num">'+builds.map((b,i)=>'<div class="'+b+'">'+fmt(values[i],["speed","spans_p50","timers_p95","paints_p50","paints_p95"].includes(metric)?2:1)+'</div>').join("")+'</div></div>';
+    }).join("")+'</div>';
+  }).join("");
+  const unit = metric==="per_second"?(group[0].c.kind==="tui"?"更新数 / 秒":"行数 / 秒"):$("metric").selectedOptions[0].text;
+  $("barNote").textContent=(metric==="speed"?measure(group[0].c)+" (ms)":unit)+"　·　各グラフは共通の尺度。— は測定値なし。";
+}
+function table(head,body) {
+  return "<thead><tr>"+head.map(t=>"<th>"+t+"</th>").join("")+"</tr></thead><tbody>"+body.map(row=>"<tr>"+row.map(v=>"<td>"+v+"</td>").join("")+"</tr>").join("")+"</tbody>";
+}
+let selected=initial.index;
+function results() {
+  const sort=$("sort").value;
+  const cmp=sort.startsWith("delta");
+  const value=r=>cmp?delta(r,sort.slice(6)):r.candidate[sort];
+  const group=rows.filter(r=>$("filter").value==="all"||r.name===$("filter").value);
+  if(sort!=="index") group.sort((a,b)=>(value(b)??-Infinity)-(value(a)??-Infinity));
+  $("visible").textContent=group.length+" 条件";
+  const head=["操作","タブ","履歴上限","時間の種類",...(compare?["基準 ms","対象 ms","差"]:["ms"]),
+    ...(compare?["基準 Private","対象 Private","差"]:["Private"]), ...(compare?["基準 増加 / 最大","対象 増加 / 最大"]:["増加 / 最大"]),"最大 Private","WS","CPU %"];
+  $("results").innerHTML=table(head,group.map(r=>{
+    const c=r.c, v=r.candidate;
+    const extra=outputCase(c)?" <small>"+fmt(c.lines,0)+" 行</small>":c.kind==="fill"?" <small>"+Number(c.rows)+" 行表示</small>":"";
+    const name='<button data-i="'+r.index+'">'+escapeHTML(r.name)+'</button>'+extra;
+    return [name,Number(c.tabs),fmt(c.history,0),measure(c),
+      ...(compare?[fmt(r.baseline.speed,2),fmt(v.speed,2),diff(r,"speed")]:[fmt(v.speed,2)]),
+      ...(compare?[fmt(r.baseline.private),fmt(v.private),diff(r,"private")]:[fmt(v.private)]),
+      ...builds.map(b=>fmt(r[b].growth)+" / "+fmt(r[b].growth_peak)),fmt(v.peak_private),fmt(v.rss),fmt(v.cpu)];
+  }));
+  for (const button of $("results").querySelectorAll("button")) {
+    const i=Number(button.dataset.i);
+    button.closest("tr").classList.toggle("active",selected===i);
+    button.onclick=()=>{
+      selected=i;
+      detail();
+      results();
+      $("detail").focus({preventScroll:true});
+      $("detail").scrollIntoView({block:"start"});
+    };
+  }
+}
+function detail() {
+  const {c,name}=rows[selected];
+  const all=data.runs.filter(r=>r.index===selected);
+  const ok=all.filter(r=>!r.error);
+  const head=["試行","時間 ms","操作 p50","操作 p95","操作回数","超過 p95","標本数","描画 p50","描画 p95","描画回数",
+    "Private","最大 Private","増加","最大増加","WS","最大 WS","CPU %","履歴合計","裏出力行数",c.kind==="tui"?"更新 / 秒":"行 / 秒"];
+  const values=ok.map(r=>[side(r.build)+" #"+Number(r.repeat),fmt(r.speed,2),fmt(r.spans_p50,2),fmt(r.spans_p95,2),
+    fmt(r.spans_n,0),fmt(r.timers_p95,2),fmt(r.timers_n,0),
+    fmt(r.paints_p50,2),fmt(r.paints_p95,2),fmt(r.paints_n,0),fmt(r.private),fmt(r.peak_private),fmt(r.growth),fmt(r.growth_peak),fmt(r.rss),
+    fmt(r.peak_rss),fmt(r.cpu),fmt(r.history,0),fmt(r.background_lines,0),fmt(r.per_second,0)]);
+  const errors=all.filter(r=>r.error).map(r=>'<pre class="bad">'+side(r.build)+" #"+Number(r.repeat)+" "+escapeHTML(r.error)+'</pre>').join("");
+  $("detail").innerHTML='<div class="row"><h2>'+escapeHTML(name)+'　試行の詳細</h2><button id="back">結果一覧に戻る ↑</button></div>'+
+    '<p class="hint">'+Number(c.tabs)+' タブ / 履歴上限 '+fmt(c.history,0)+' 行 / '+fmt(c.lines,0)+(c.kind==="tui"?" 更新":" 行投入 / ペイン")+
+    ' / '+measure(c)+'</p>'+errors+
+    (ok.length?'<div class="scroll"><table>'+table(head,values)+'</table></div><h3>起動からのメモリ推移</h3>'+
+    '<div class="row"><span class="hint">実線は Private Bytes、破線は Working Set。縦線は準備完了を示す。</span><label>試行 <select id="trial"></select></label></div><div id="timeline"></div>':'<p>成功した試行なし</p>');
+  $("back").onclick=()=>{ $("results").closest("section").scrollIntoView(); };
+  if(!ok.length) return;
+  for(const n of [...new Set(ok.map(r=>Number(r.repeat)))].sort((a,b)=>a-b)) addOption("trial",n,"#"+n);
+  $("trial").onchange=()=>timeline(ok.filter(r=>r.repeat===Number($("trial").value)));
+  $("trial").onchange();
+}
+function timeline(runs) {
+  const points=runs.flatMap(r=>r.timeline);
+  const last=points.reduce((m,p)=>Math.max(m,p[0]),0.001);
+  const max=Math.ceil(points.reduce((m,p)=>Math.max(m,p[1],p[2]),1)/50)*50;
+  const x=t=>60+880*t/last, y=m=>210-180*m/max;
+  let svg='<svg viewBox="0 0 960 248" aria-label="メモリ推移" role="img" font-size="12" fill="#526880">';
+  for(let i=0;i<=4;i++) {
+    const h=y(max*i/4);
+    svg+='<path stroke="#dae4ed" d="M60 '+h+'H940"/><text x="50" text-anchor="end" y="'+(h+4)+'">'+fmt(max*i/4,1)+'</text>'+
+      '<text x="'+x(last*i/4)+'" y="232" text-anchor="middle">'+fmt(last*i/4,1)+' s</text>';
+  }
+  for(const r of runs) {
+    svg+='<g class="'+r.build+'" fill="none" stroke="currentColor"><path opacity=".45" d="M'+x(r.ready_ms/1000)+' 30V210"/>';
+    for(const k of [1,2]) {
+      svg+='<polyline stroke-width="2" '+(k===2?'stroke-dasharray="5 4"':'')+' points="'+r.timeline.map(p=>x(p[0])+","+y(p[k])).join(" ")+'"/>';
+    }
+    svg+='</g>';
+  }
+  $("timeline").innerHTML='<div class="row"><small>MiB</small>'+runs.map(r=>legend(r.build)).join("")+'</div>'+svg+'</svg>';
+  const key=rows[selected].c.kind==="scroll"?"paints":runs.some(r=>r.spans?.length)?"spans":"timers";
+  const count=Math.max(...runs.map(r=>r[key]?.length||0));
+  if(!count) return;
+  const top=Math.max(1,...runs.map(r=>r[key+"_max"]||0));
+  const title={spans:"操作ごとの応答時間",paints:"描画ごとの処理時間",timers:"タイマーの超過時間"}[key];
+  let trace='<h3>'+title+' (ms)</h3><p class="hint">横軸は試行内の標本番号。点にマウスを重ねると値を確認できる。</p>';
+  trace+='<svg viewBox="0 0 960 222" role="img" aria-label="'+title+'" font-size="12" fill="#526880">';
+  const px=i=>60+880*i/Math.max(1,count-1), py=v=>180-160*v/top;
+  for(let i=0;i<=4;i++) {
+    const h=py(top*i/4);
+    trace+='<path stroke="#dae4ed" d="M60 '+h+'H940"/><text x="50" text-anchor="end" y="'+(h+4)+'">'+fmt(top*i/4,2)+'</text>';
+  }
+  for(let i=0;i<count;i+=Math.ceil(count/12)) {
+    trace+='<text x="'+px(i)+'" text-anchor="middle" y="205">'+(i+1)+'</text>';
+  }
+  for(const r of runs) {
+    const v=r[key]||[];
+    trace+='<g class="'+r.build+'"><polyline fill="none" stroke="currentColor" stroke-width="1.5" points="'+
+      v.map((n,i)=>px(i)+","+py(n)).join(" ")+'"/>';
+    trace+=v.map((n,i)=>'<circle fill="currentColor" cx="'+px(i)+'" cy="'+py(n)+'" r="3"><title>'+
+      side(r.build)+' #'+(i+1)+' · '+fmt(n,3)+' ms</title></circle>').join("")+'</g>';
+  }
+  $("timeline").insertAdjacentHTML("beforeend",trace+'</svg>');
+}
+if(compare) {
+  addOption("sort","delta_speed","時間の増加率順");
+  addOption("sort","delta_private","Private Bytes の増加率順");
+  $("results").parentElement.insertAdjacentHTML("beforebegin",'<p class="hint">差は基準比。<b class="down">減少</b> / <b class="up">増加</b>。最大 Private、WS、CPU は対象ビルドの値。詳細で両ビルドを比較できる。</p>');
+}
+$("operation").onchange=$("metric").onchange=bars;
+$("filter").onchange=()=>{
+  if($("filter").value!=="all") {
+    $("operation").value=$("filter").value;
+    bars();
+  }
+  results();
+};
+$("sort").onchange=results;
+bars();
+results();
+detail();
+</script>
+</body>
+</html>
