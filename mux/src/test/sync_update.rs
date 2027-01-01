@@ -332,3 +332,17 @@ fn poll_for_input_reports_ready_or_timed_out() {
 
     assert!(matches!(poll_for_input(&rx, started), PollResult::TimedOut));
 }
+
+#[test]
+fn poll_for_input_times_out_at_the_deadline_despite_pending_input() {
+    let (mut tx, rx) = socketpair().unwrap();
+    tx.write_all(b"x").unwrap();
+
+    // Repeat because the outcome used to depend on the clock resolution
+    for _ in 0..100 {
+        assert!(matches!(
+            poll_for_input(&rx, Instant::now()),
+            PollResult::TimedOut
+        ));
+    }
+}
