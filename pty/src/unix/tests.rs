@@ -122,6 +122,8 @@ fn pty_spawn_does_not_inherit_extra_descriptors() {
     command.args(["-c", "! test \"$1\" -ef \"$2\"", "sh"]);
     command.arg(format!("/dev/fd/{fd}"));
     command.arg(&path.0);
+    // The default is $HOME, which does not exist in the Nix build sandbox
+    command.cwd("/");
 
     assert!(pty
         .slave
