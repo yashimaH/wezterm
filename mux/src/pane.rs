@@ -292,6 +292,11 @@ pub trait Pane: Downcast + Send + Sync {
     }
     fn mouse_event(&self, event: MouseEvent) -> anyhow::Result<()>;
     fn perform_actions(&self, _actions: Vec<termwiz::escape::Action>) {}
+    /// Like `perform_actions`, but other threads may see the pane while only
+    /// some of the actions are applied. See `UrgentRead`.
+    fn perform_actions_interruptibly(&self, actions: Vec<termwiz::escape::Action>) {
+        self.perform_actions(actions)
+    }
     fn is_dead(&self) -> bool;
     fn kill(&self) {}
     fn palette(&self) -> ColorPalette;
