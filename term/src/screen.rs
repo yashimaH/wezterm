@@ -125,6 +125,23 @@ mod storage_test {
     }
 
     #[test]
+    fn erasing_the_scrollback_releases_storage() {
+        let mut screen = new_screen(TerminalSize::default());
+        let rows = screen.physical_rows;
+        scroll(&mut screen, rows + SCROLLBACK);
+        // Stable indices must keep counting the erased lines
+        let top = screen.visible_row_to_stable_row(0);
+        screen.erase_scrollback();
+        assert_eq!(screen.lines.len(), rows);
+        assert_eq!(screen.lines.capacity(), rows);
+        assert_eq!(screen.visible_row_to_stable_row(0), top);
+
+        scroll(&mut screen, SCROLLBACK * 2);
+        assert_eq!(screen.lines.len(), rows + SCROLLBACK);
+        assert_eq!(screen.lines.capacity(), rows + SCROLLBACK);
+    }
+
+    #[test]
     fn resize_keeps_a_full_screen_within_the_limit() {
         for is_conpty in [false, true] {
             let mut size = TerminalSize::default();
@@ -884,6 +901,8 @@ impl Screen {
                 self.stable_row_index_offset += 1;
             }
         }
+        // Popping lines keeps their storage, which is large for a long history
+        self.lines.shrink_to(self.physical_rows);
     }
 
     /// ```text
