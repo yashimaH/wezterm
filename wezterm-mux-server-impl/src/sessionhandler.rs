@@ -4,6 +4,7 @@ use codec::*;
 use config::TermConfig;
 use mux::client::ClientId;
 use mux::domain::SplitSource;
+use mux::output::UrgentRead;
 use mux::pane::{CachePolicy, Pane, PaneId};
 use mux::renderable::{RenderableDimensions, StableCursorPosition};
 use mux::tab::TabId;
@@ -156,6 +157,7 @@ fn maybe_push_pane_changes(
     sender: PduSender,
     per_pane: Arc<Mutex<PerPane>>,
 ) -> anyhow::Result<()> {
+    let _urgent = UrgentRead::new();
     let mut per_pane = per_pane.lock().unwrap();
     if let Some(resp) = per_pane.compute_changes(pane, None) {
         sender.send(DecodedPdu {
@@ -398,6 +400,7 @@ impl SessionHandler {
                 spawn_into_main_thread(async move {
                     catch(
                         move || {
+                            let _urgent = UrgentRead::new();
                             let mux = Mux::get();
                             let mut tabs = vec![];
                             let mut tab_titles = vec![];

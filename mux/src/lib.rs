@@ -38,6 +38,7 @@ pub mod client;
 pub mod connui;
 pub mod domain;
 pub mod localpane;
+pub mod output;
 pub mod pane;
 pub mod renderable;
 pub mod ssh;
@@ -117,13 +118,29 @@ pub struct Mux {
 
 const BUFSIZE: usize = 1024 * 1024;
 
+#[derive(Clone, Copy)]
+enum Apply {
+    /// The actions form a "frame" that would flicker if it was painted halfway
+    Atomically,
+    /// The output was cut at an arbitrary point anyway
+    Interruptibly,
+}
+
 /// This function applies parsed actions to the pane and notifies any
 /// mux subscribers about the output event
-fn send_actions_to_mux(pane: &Weak<dyn Pane>, dead: &Arc<AtomicBool>, actions: Vec<Action>) {
+fn send_actions_to_mux(
+    pane: &Weak<dyn Pane>,
+    dead: &Arc<AtomicBool>,
+    actions: Vec<Action>,
+    apply: Apply,
+) {
     let start = Instant::now();
     match pane.upgrade() {
         Some(pane) => {
-            pane.perform_actions(actions);
+            match apply {
+                Apply::Atomically => pane.perform_actions(actions),
+                Apply::Interruptibly => pane.perform_actions_interruptibly(actions),
+            }
             histogram!("send_actions_to_mux.perform_actions.latency").record(start.elapsed());
             Mux::notify_from_any_thread(MuxNotification::PaneOutput(pane.pane_id()));
         }
@@ -190,12 +207,18 @@ fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: Fil
                     action.append_to(&mut actions);
 
                     if flush && !actions.is_empty() {
-                        send_actions_to_mux(&pane, &dead, std::mem::take(&mut actions));
+                        send_actions_to_mux(
+                            &pane,
+                            &dead,
+                            std::mem::take(&mut actions),
+                            Apply::Atomically,
+                        );
                         action_size = 0;
                     }
                 });
                 action_size += size;
                 if !actions.is_empty() && !hold {
+                    let mut apply = Apply::Interruptibly;
                     // If we haven't accumulated too much data,
                     // pause for a short while to increase the chances
                     // that we coalesce a full "frame" from an unoptimized
@@ -221,11 +244,13 @@ fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: Fil
                             }
 
                             // Not readable in time: let the data we have flow into
-                            // the terminal model
+                            // the terminal model. The pause suggests that the
+                            // "frame" is complete.
+                            apply = Apply::Atomically;
                         }
                     }
 
-                    send_actions_to_mux(&pane, &dead, std::mem::take(&mut actions));
+                    send_actions_to_mux(&pane, &dead, std::mem::take(&mut actions), apply);
                     deadline = None;
                     action_size = 0;
                 }
@@ -242,7 +267,12 @@ fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: Fil
     // for very short lived commands so that we don't forget to
     // display what they displayed.
     if !actions.is_empty() {
-        send_actions_to_mux(&pane, &dead, std::mem::take(&mut actions));
+        send_actions_to_mux(
+            &pane,
+            &dead,
+            std::mem::take(&mut actions),
+            Apply::Atomically,
+        );
     }
 }
 
