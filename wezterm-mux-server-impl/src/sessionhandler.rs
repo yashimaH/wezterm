@@ -46,6 +46,8 @@ pub(crate) struct PerPane {
     sent_initial_palette: bool,
     seqno: SequenceNo,
     config_generation: usize,
+    /// Set while a push is waiting to run on the main thread
+    push_scheduled: bool,
     pub(crate) notifications: Vec<Alert>,
 }
 
@@ -241,7 +243,22 @@ impl SessionHandler {
     pub fn schedule_pane_push(&mut self, pane_id: PaneId) {
         let sender = self.to_write_tx.clone();
         let per_pane = self.per_pane(pane_id);
+        {
+            // A push sends everything that changed since the previous one, so
+            // a push that is still waiting also covers this request. It
+            // considers the whole scrollback: queueing one per notification
+            // lets a busy pane add work faster than the main thread, which is
+            // also the GUI thread, can finish it.
+            let mut per_pane = per_pane.lock().unwrap();
+            if per_pane.push_scheduled {
+                return;
+            }
+            per_pane.push_scheduled = true;
+        }
         spawn_into_main_thread(async move {
+            // Clear this before looking at the pane: output that arrives from
+            // here on may be missed by this push and needs another one
+            per_pane.lock().unwrap().push_scheduled = false;
             let mux = Mux::get();
             let pane = mux
                 .get_pane(pane_id)
