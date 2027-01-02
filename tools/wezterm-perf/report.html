@@ -112,6 +112,13 @@ svg { width:100%; height:auto; display:block; margin-top:10px }
 "use strict";
 const $ = id => document.getElementById(id);
 const data = JSON.parse($("data").textContent);
+// The same fields hold different counters on macOS.
+const macos = /^(macOS|Darwin)/.test(data.platform);
+const memoryNames = s => macos ? s.replaceAll("Private Bytes","phys_footprint").replaceAll("Private","Footprint")
+  .replaceAll("Working Set","RSS").replaceAll("WS","RSS") : s;
+if(macos) {
+  for(const e of document.querySelectorAll("option,li")) e.textContent=memoryNames(e.textContent);
+}
 const builds = ["baseline","candidate"].filter(b=>data.builds[b]);
 const compare = builds.includes("baseline");
 const settings = data.settings;
@@ -211,7 +218,7 @@ function bars() {
   $("barNote").textContent=(metric==="speed"?measure(group[0].c)+" (ms)":unit)+"　·　各グラフは共通の尺度。— は測定値なし。";
 }
 function table(head,body) {
-  return "<thead><tr>"+head.map(t=>"<th>"+t+"</th>").join("")+"</tr></thead><tbody>"+body.map(row=>"<tr>"+row.map(v=>"<td>"+v+"</td>").join("")+"</tr>").join("")+"</tbody>";
+  return "<thead><tr>"+head.map(t=>"<th>"+memoryNames(t)+"</th>").join("")+"</tr></thead><tbody>"+body.map(row=>"<tr>"+row.map(v=>"<td>"+v+"</td>").join("")+"</tr>").join("")+"</tbody>";
 }
 let selected=initial.index;
 function results() {
@@ -259,7 +266,7 @@ function detail() {
     '<p class="hint">'+Number(c.tabs)+' タブ / 履歴上限 '+fmt(c.history,0)+' 行 / '+fmt(c.lines,0)+(c.kind==="tui"?" 更新":" 行投入 / ペイン")+
     ' / '+measure(c)+'</p>'+errors+
     (ok.length?'<div class="scroll"><table>'+table(head,values)+'</table></div><h3>起動からのメモリ推移</h3>'+
-    '<div class="row"><span class="hint">実線は Private Bytes、破線は Working Set。縦線は準備完了を示す。</span><label>試行 <select id="trial"></select></label></div><div id="timeline"></div>':'<p>成功した試行なし</p>');
+    '<div class="row"><span class="hint">'+memoryNames("実線は Private Bytes、破線は Working Set。")+'縦線は準備完了を示す。</span><label>試行 <select id="trial"></select></label></div><div id="timeline"></div>':'<p>成功した試行なし</p>');
   $("back").onclick=()=>{ $("results").closest("section").scrollIntoView(); };
   if(!ok.length) return;
   for(const n of [...new Set(ok.map(r=>Number(r.repeat)))].sort((a,b)=>a-b)) addOption("trial",n,"#"+n);
@@ -311,8 +318,8 @@ function timeline(runs) {
 }
 if(compare) {
   addOption("sort","delta_speed","時間の増加率順");
-  addOption("sort","delta_private","Private Bytes の増加率順");
-  $("results").parentElement.insertAdjacentHTML("beforebegin",'<p class="hint">差は基準比。<b class="down">減少</b> / <b class="up">増加</b>。最大 Private、WS、CPU は対象ビルドの値。詳細で両ビルドを比較できる。</p>');
+  addOption("sort","delta_private",memoryNames("Private Bytes の増加率順"));
+  $("results").parentElement.insertAdjacentHTML("beforebegin",'<p class="hint">差は基準比。<b class="down">減少</b> / <b class="up">増加</b>。'+memoryNames("最大 Private、WS、CPU")+' は対象ビルドの値。詳細で両ビルドを比較できる。</p>');
 }
 $("operation").onchange=$("metric").onchange=bars;
 $("filter").onchange=()=>{

@@ -1,6 +1,6 @@
 # WezTerm の GUI 性能計測
 
-Windows 上で実際の `wezterm-gui.exe` を起動し、操作ごとの処理時間、メモリ使用量、CPU 使用率を計測する。Python 3.10 以上の標準ライブラリだけを使う。以下のコマンドはリポジトリ直下の PowerShell で実行する。
+Windows または macOS で実際の WezTerm の GUI を起動し、操作ごとの処理時間、メモリ使用量、CPU 使用率を計測する。Python 3.10 以上の標準ライブラリだけを使う。以下のコマンドは Windows の例で、リポジトリ直下の PowerShell で実行する。macOS での違いは「macOS で計測する」に示す。
 
 ## 最初の実行
 
@@ -13,6 +13,29 @@ python tools/wezterm-perf/bench.py --quick
 終了時に表示される HTML をブラウザーで開く。ファイル名の既定値は `target/wezterm-perf-YYYYMMDD-HHMMSS.html` である。HTML に全データが埋め込まれるため、オフラインでも JavaScript が有効なブラウザーで閲覧できる。操作名をクリックすると、試行ごとの数値と起動からのメモリ推移が表示される。同名の CSV に各試行の要約、JSON に時間の標本とメモリ推移を含む全データが保存される。
 
 `--quick` は動作確認用の 27 条件である。通常は 78 条件を各 1 回実行する。試行ごとに別の Windows デスクトップ、新しい GUI プロセス、一時的な Lua 設定、出力用の Python プロセスが使われる。普段のウィンドウ、設定ファイル、履歴は使わない。GUI の描画がログで確認できない場合は失敗として記録される。
+
+## macOS で計測する
+
+```sh
+cargo build --locked --release -p wezterm-gui
+python3 tools/wezterm-perf/bench.py --quick
+python3 tools/wezterm-perf/bench.py --baseline /path/to/old/wezterm-gui --repeat 3 --output target/compare.html
+```
+
+| 項目 | Windows | macOS |
+|---|---|---|
+| 既定の対象 | `target/release/wezterm-gui.exe` | `target/release/wezterm-gui` |
+| ウィンドウ | 別のデスクトップに隔離 | 普段の画面に表示 |
+| `private` の値 | Private Bytes | `proc_pid_rusage` の `phys_footprint` |
+| `rss` の値 | Working Set | 常駐サイズ (RSS) |
+| `peak_rss` | あり | 同じ API に該当する値がないため空欄 |
+| CPU 時間 | `GetProcessTimes` | `proc_pid_rusage`。Mach の時間単位から秒に換算 |
+| 描画方式 | `egl` (既定)、`wgl`、`webgpu` | `cgl` (既定)、`egl`、`webgpu` |
+| `fonts` のフォント | Consolas、MS Gothic、Yu Gothic、Segoe UI Emoji | Menlo、Hiragino Sans、Hiragino Mincho ProN、Apple Color Emoji |
+
+- ウィンドウが画面に現れ、キーボードのフォーカスを奪うことがある。計測中は操作しない。画面をロックしない。画面のスリープは `caffeinate` で防ぐ。
+- `phys_footprint` は圧縮されたメモリを含む。定義が違うため Private Bytes と値を比べない。
+- `--renderer egl` は実行ファイルと同じフォルダーに `libEGL.dylib` がある場合だけ ANGLE を使う。ない場合は CGL になる。実際の描画方式はレポート末尾で確認する。
 
 ## 測定例
 
@@ -79,7 +102,7 @@ python tools/wezterm-perf/bench.py --baseline C:\usr\wezterm\wezterm-gui.exe --c
 python tools/wezterm-perf/bench.py --render target/compare.json --output target/partial.html
 ```
 
-JSON は試行ごとに更新される。Ctrl+C で中断した場合も完了分の HTML と CSV が出力される。`--render` を使うと既存の JSON から HTML と CSV を再生成できる。計測を伴わない再生成は Windows 以外でも動作する。出力先には新しい名前を指定する。試行に失敗や未実施がある場合、終了コードは 1 になる。
+JSON は試行ごとに更新される。Ctrl+C で中断した場合も完了分の HTML と CSV が出力される。`--render` を使うと既存の JSON から HTML と CSV を再生成できる。計測を伴わない再生成は Windows と macOS 以外でも動作する。出力先には新しい名前を指定する。試行に失敗や未実施がある場合、終了コードは 1 になる。
 
 ## 操作と指標
 

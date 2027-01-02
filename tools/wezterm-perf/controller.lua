@@ -3,6 +3,7 @@ local w = require 'wezterm'
 local spec = w.json_parse(os.getenv 'WT_PERF_SPEC')
 local kind = spec.kind
 local spans, timers = {}, {}
+local macos = w.target_triple:find('darwin', 1, true) ~= nil
 local pending, started, expected_width, start_time
 
 local function now()
@@ -196,6 +197,10 @@ w.on('gui-startup', function(cmd)
             gui:perform_action(w.action.ScrollByPage(up and -1 or 1), pane)
           elseif kind == 'resize' then
             expected_width = n % 2 == 1 and math.floor(d.pixel_width * 0.75) or d.pixel_width
+            if macos then
+              -- Windows are sized in points, which are 2 pixels on Retina displays.
+              expected_width = expected_width - expected_width % 2
+            end
             pending = true
             started = now()
             gui:set_inner_size(expected_width, d.pixel_height)
@@ -250,11 +255,13 @@ w.on('gui-startup', function(cmd)
   end)
 end)
 
--- Large fonts that come with Windows. The default font is built into WezTerm,
+-- Large fonts that come with the OS. The default font is built into WezTerm,
 -- so it doesn't show how the data of system fonts is held.
 local font
 if kind == 'fonts' then
-  font = w.font_with_fallback { 'Consolas', 'MS Gothic', 'Yu Gothic', 'Segoe UI Emoji' }
+  font = w.font_with_fallback(macos
+    and { 'Menlo', 'Hiragino Sans', 'Hiragino Mincho ProN', 'Apple Color Emoji' }
+    or { 'Consolas', 'MS Gothic', 'Yu Gothic', 'Segoe UI Emoji' })
 end
 
 return {
