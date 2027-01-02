@@ -36,7 +36,40 @@ where
     process_async(stream).await
 }
 
-pub async fn process_async<T>(mut stream: Async<T>) -> anyhow::Result<()>
+pub async fn process_async<T>(stream: Async<T>) -> anyhow::Result<()>
+where
+    T: 'static,
+    T: std::io::Read,
+    T: std::io::Write,
+    T: std::fmt::Debug,
+    T: async_io::IoSafe,
+{
+    match serve_client(stream).await {
+        // Clients hang up whenever they are done: no need to make a noise
+        Err(err) if is_disconnect(&err) => Ok(()),
+        result => result,
+    }
+}
+
+/// Which error reports that the client is gone depends on the platform and on
+/// whether we were reading or writing. Notably, when a client exits without
+/// reading everything that we sent, the connection is reset.
+fn is_disconnect(err: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        err.root_cause()
+            .downcast_ref::<std::io::Error>()
+            .map(|err| err.kind()),
+        Some(
+            ErrorKind::UnexpectedEof
+                | ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+        )
+    )
+}
+
+async fn serve_client<T>(mut stream: Async<T>) -> anyhow::Result<()>
 where
     T: 'static,
     T: std::io::Read,
@@ -70,18 +103,9 @@ where
 
         match smol::future::or(rx_msg, wait_for_read).await {
             Ok(Item::Readable) => {
-                let decoded = match Pdu::decode_async(&mut stream, None).await {
-                    Ok(data) => data,
-                    Err(err) => {
-                        if let Some(err) = err.root_cause().downcast_ref::<std::io::Error>() {
-                            if err.kind() == std::io::ErrorKind::UnexpectedEof {
-                                // Client disconnected: no need to make a noise
-                                return Ok(());
-                            }
-                        }
-                        return Err(err).context("reading Pdu from client");
-                    }
-                };
+                let decoded = Pdu::decode_async(&mut stream, None)
+                    .await
+                    .context("reading Pdu from client")?;
                 // Subscribe before processing the request so that the client
                 // can't miss a change to the state that we respond with.
                 if !subscribed {
@@ -92,28 +116,12 @@ where
                 handler.process_one(decoded);
             }
             Ok(Item::WritePdu(decoded)) => {
-                match decoded.pdu.encode_async(&mut stream, decoded.serial).await {
-                    Ok(()) => {}
-                    Err(err) => {
-                        if let Some(err) = err.root_cause().downcast_ref::<std::io::Error>() {
-                            if err.kind() == std::io::ErrorKind::BrokenPipe {
-                                // Client disconnected: no need to make a noise
-                                return Ok(());
-                            }
-                        }
-                        return Err(err).context("encoding PDU to client");
-                    }
-                };
-                match stream.flush().await {
-                    Ok(()) => {}
-                    Err(err) => {
-                        if err.kind() == std::io::ErrorKind::BrokenPipe {
-                            // Client disconnected: no need to make a noise
-                            return Ok(());
-                        }
-                        return Err(err).context("flushing PDU to client");
-                    }
-                }
+                decoded
+                    .pdu
+                    .encode_async(&mut stream, decoded.serial)
+                    .await
+                    .context("encoding PDU to client")?;
+                stream.flush().await.context("flushing PDU to client")?;
             }
             Ok(Item::Notif(MuxNotification::PaneOutput(pane_id))) => {
                 handler.schedule_pane_push(pane_id);

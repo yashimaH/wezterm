@@ -23,13 +23,18 @@ fn set_new_mux() -> (MutexGuard<'static, ()>, Arc<Mux>) {
     (guard, mux)
 }
 
-#[test]
-fn notifications_start_with_the_first_request() {
-    let (_guard, mux) = set_new_mux();
-
+/// Returns the client and the server end of a connection
+fn connect() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (server, _) = listener.accept().unwrap();
+    (client, server)
+}
+
+#[test]
+fn notifications_start_with_the_first_request() {
+    let (_guard, mux) = set_new_mux();
+    let (client, server) = connect();
 
     smol::block_on(async {
         let mut client = Async::new(client).unwrap();
@@ -56,6 +61,43 @@ fn notifications_start_with_the_first_request() {
         };
         smol::future::try_zip(server, client).await.unwrap();
     });
+}
+
+/// Ends a session by closing the client while a reply is still unread, which
+/// resets the connection
+fn reset_connection(after_close: impl FnOnce(&Mux)) -> anyhow::Result<()> {
+    let (_guard, mux) = set_new_mux();
+    let (client, server) = connect();
+
+    smol::block_on(async {
+        let mut client = Async::new(client).unwrap();
+        let server = process_async(Async::new(server).unwrap());
+        let client = async move {
+            Pdu::Ping(codec::Ping {})
+                .encode_async(&mut client, 1)
+                .await?;
+            client.readable().await?;
+            drop(client);
+            after_close(&mux);
+            Ok(())
+        };
+        smol::future::try_zip(server, client).await.map(|_| ())
+    })
+}
+
+#[test]
+fn reset_while_reading_is_a_normal_disconnect() {
+    reset_connection(|_| {}).unwrap();
+}
+
+#[test]
+fn reset_while_writing_is_a_normal_disconnect() {
+    reset_connection(|mux| {
+        for pane_id in 0..10 {
+            mux.notify(MuxNotification::PaneFocused(pane_id));
+        }
+    })
+    .unwrap();
 }
 
 /// Runs everything that is queued now and returns how many tasks that was
