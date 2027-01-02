@@ -1,8 +1,11 @@
 use crate::dispatch::process_async;
+use crate::sessionhandler::{PduSender, SessionHandler};
 use codec::Pdu;
 use mux::{Mux, MuxNotification};
+use promise::spawn::{spawn_into_main_thread, SimpleExecutor};
 use smol::Async;
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The mux is global, so the tests have to take turns
@@ -53,4 +56,39 @@ fn notifications_start_with_the_first_request() {
         };
         smol::future::try_zip(server, client).await.unwrap();
     });
+}
+
+/// Runs everything that is queued now and returns how many tasks that was
+fn drain(executor: &SimpleExecutor) -> usize {
+    let done = Arc::new(AtomicBool::new(false));
+    spawn_into_main_thread({
+        let done = Arc::clone(&done);
+        async move { done.store(true, Ordering::SeqCst) }
+    })
+    .detach();
+    let mut count = 0;
+    loop {
+        executor.tick().unwrap();
+        if done.load(Ordering::SeqCst) {
+            return count;
+        }
+        count += 1;
+    }
+}
+
+#[test]
+fn waiting_push_covers_later_requests() {
+    let (_guard, _mux) = set_new_mux();
+    let executor = SimpleExecutor::new();
+    let mut handler = SessionHandler::new(PduSender::new(|_| Ok(())));
+
+    for _ in 0..100 {
+        handler.schedule_pane_push(1);
+        handler.schedule_pane_push(2);
+    }
+    assert_eq!(drain(&executor), 2, "one push for each pane");
+
+    // A push that has run must not swallow the output that follows it
+    handler.schedule_pane_push(1);
+    assert_eq!(drain(&executor), 1);
 }
