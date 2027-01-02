@@ -557,6 +557,18 @@ impl Pane for LocalPane {
         self.terminal.lock().perform_actions(actions)
     }
 
+    fn perform_actions_interruptibly(&self, actions: Vec<termwiz::escape::Action>) {
+        let mut terminal = self.terminal.lock();
+        for slice in crate::output::slice_actions(actions) {
+            // Each call gets its own sequence number, so a reader that got in
+            // between can tell what changed since then
+            terminal.perform_actions(slice);
+            if crate::output::UrgentRead::is_pending() {
+                MutexGuard::bump(&mut terminal);
+            }
+        }
+    }
+
     fn mouse_event(&self, event: MouseEvent) -> Result<(), Error> {
         Mux::get().record_input_for_current_identity();
         self.terminal.lock().mouse_event(event)

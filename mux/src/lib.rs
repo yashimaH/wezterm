@@ -42,6 +42,7 @@ pub mod client;
 pub mod connui;
 pub mod domain;
 pub mod localpane;
+pub mod output;
 pub mod pane;
 pub mod renderable;
 pub mod ssh;
@@ -123,13 +124,29 @@ pub struct Mux {
 
 const BUFSIZE: usize = 1024 * 1024;
 
+#[derive(Clone, Copy)]
+enum Apply {
+    /// The actions form a "frame" that would flicker if it was painted halfway
+    Atomically,
+    /// The output was cut at an arbitrary point anyway
+    Interruptibly,
+}
+
 /// This function applies parsed actions to the pane and notifies any
 /// mux subscribers about the output event
-fn send_actions_to_mux(pane: &Weak<dyn Pane>, dead: &Arc<AtomicBool>, actions: Vec<Action>) {
+fn send_actions_to_mux(
+    pane: &Weak<dyn Pane>,
+    dead: &Arc<AtomicBool>,
+    actions: Vec<Action>,
+    apply: Apply,
+) {
     let start = Instant::now();
     match pane.upgrade() {
         Some(pane) => {
-            pane.perform_actions(actions);
+            match apply {
+                Apply::Atomically => pane.perform_actions(actions),
+                Apply::Interruptibly => pane.perform_actions_interruptibly(actions),
+            }
             histogram!("send_actions_to_mux.perform_actions.latency").record(start.elapsed());
             Mux::notify_from_any_thread(MuxNotification::PaneOutput(pane.pane_id()));
         }
@@ -240,9 +257,14 @@ struct PendingOutput<'a> {
 
 impl PendingOutput<'_> {
     /// Sends everything that is pending to the terminal
-    fn flush(&mut self) {
+    fn flush(&mut self, apply: Apply) {
         if !self.actions.is_empty() {
-            send_actions_to_mux(self.pane, self.dead, std::mem::take(&mut self.actions));
+            send_actions_to_mux(
+                self.pane,
+                self.dead,
+                std::mem::take(&mut self.actions),
+                apply,
+            );
             self.size = 0;
         }
     }
@@ -270,7 +292,7 @@ impl PendingOutput<'_> {
         if self.hold && is_passthrough_query(&action, self.kitty_state_pending) {
             // Only the query is sent; the held actions stay
             // pending, so size is left alone
-            send_actions_to_mux(self.pane, self.dead, vec![action]);
+            send_actions_to_mux(self.pane, self.dead, vec![action], Apply::Atomically);
             return;
         }
         let mut flush = false;
@@ -328,7 +350,7 @@ impl PendingOutput<'_> {
         }
         action.append_to(&mut self.actions);
         if flush {
-            self.flush();
+            self.flush(Apply::Atomically);
         }
     }
 }
@@ -368,6 +390,13 @@ fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: Fil
             Some(*deadline.get_or_insert_with(|| Instant::now() + delay))
         };
         if let Some(send_at) = send_at {
+            // If the time is up before we even wait, then the output kept
+            // coming. A pause instead suggests that the "frame" is complete.
+            let apply = if !pending.hold && Instant::now() >= send_at {
+                Apply::Interruptibly
+            } else {
+                Apply::Atomically
+            };
             let due = match poll_for_input(&rx, send_at) {
                 PollResult::Ready => false,
                 PollResult::TimedOut => true,
@@ -383,7 +412,7 @@ fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: Fil
             if due {
                 pending.release();
                 deadline = None;
-                pending.flush();
+                pending.flush(apply);
                 continue;
             }
         }
@@ -413,7 +442,7 @@ fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: Fil
     // to be displayed before we return from here; this is important
     // for very short lived commands so that we don't forget to
     // display what they displayed.
-    pending.flush();
+    pending.flush(Apply::Atomically);
 }
 
 fn set_socket_buffer(fd: &mut FileDescriptor, option: i32, size: usize) -> anyhow::Result<()> {
@@ -1685,6 +1714,8 @@ mod tests {
         exit_behavior: ExitBehavior,
         is_dead: bool,
         actions: Arc<Mutex<Vec<Action>>>,
+        /// The subset of `actions` that other threads may see half applied
+        interruptible: Mutex<Vec<Action>>,
     }
 
     impl TestPane {
@@ -1694,6 +1725,7 @@ mod tests {
                 exit_behavior,
                 is_dead: false,
                 actions,
+                interruptible: Mutex::new(vec![]),
             }
         }
 
@@ -1707,6 +1739,7 @@ mod tests {
                 exit_behavior,
                 is_dead,
                 actions,
+                interruptible: Mutex::new(vec![]),
             }
         }
     }
@@ -1771,6 +1804,11 @@ mod tests {
         fn mouse_event(&self, _: MouseEvent) -> anyhow::Result<()> {
             unimplemented!()
         }
+        fn perform_actions_interruptibly(&self, actions: Vec<Action>) {
+            self.interruptible.lock().extend(actions.iter().cloned());
+            self.perform_actions(actions);
+        }
+
         fn perform_actions(&self, actions: Vec<Action>) {
             let pane_id = self.pane_id;
             for action in &actions {
@@ -2006,6 +2044,38 @@ mod tests {
                 ObservedEvent::PaneRemoved,
             ]
         );
+    }
+
+    #[test]
+    fn only_continuous_output_is_interruptible() {
+        let _lock = crate::test::TEST_LOCK.lock();
+        config::use_this_configuration(config::Config::default_config());
+        let executor = promise::spawn::SimpleExecutor::new();
+        let mux = Arc::new(Mux::new(None));
+        Mux::set_mux(&mux);
+        let _guard = MuxShutdownGuard;
+
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let test_pane = Arc::new(TestPane::new(ExitBehavior::Close, Arc::clone(&actions)));
+        let pane: Arc<dyn Pane> = test_pane.clone();
+        let weak_pane = Arc::downgrade(&pane);
+        mux.panes.write().insert(pane.pane_id(), pane);
+
+        // Both parts are larger than the parser's buffer
+        let frame = "s\r\n".repeat(200_000);
+        let flood = "f\r\n".repeat(200_000);
+        let payload = format!("\x1b[?2026h{frame}\x1b[?2026l{flood}").into_bytes();
+        let reader_thread = thread::spawn(move || {
+            read_from_pane_pty(weak_pane, None, Box::new(Cursor::new(payload)));
+        });
+        reader_thread.join().unwrap();
+        drain_main_thread_queue(&executor);
+
+        let all = collect_printed_text(&actions.lock());
+        assert_eq!(all, "s".repeat(200_000) + &"f".repeat(200_000));
+        let interruptible = collect_printed_text(&test_pane.interruptible.lock());
+        assert!(interruptible.contains('f'));
+        assert!(!interruptible.contains('s'), "a synchronized frame was cut");
     }
 
     #[test]
