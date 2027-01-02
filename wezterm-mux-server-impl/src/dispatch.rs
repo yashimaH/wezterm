@@ -58,11 +58,11 @@ where
     });
     let mut handler = SessionHandler::new(pdu_sender);
 
-    {
-        let mux = Mux::get();
-        let tx = item_tx.clone();
-        mux.subscribe(move |n| tx.try_send(Item::Notif(n)).is_ok());
-    }
+    // Connecting alone doesn't make the peer interested in the mux: checking
+    // whether a socket is alive, as our own update checker does, connects and
+    // then hangs up without a request. Pushing pane changes to such a peer is
+    // wasted work that stalls the main thread.
+    let mut subscribed = false;
 
     loop {
         let rx_msg = item_rx.recv();
@@ -82,6 +82,13 @@ where
                         return Err(err).context("reading Pdu from client");
                     }
                 };
+                // Subscribe before processing the request so that the client
+                // can't miss a change to the state that we respond with.
+                if !subscribed {
+                    subscribed = true;
+                    let tx = item_tx.clone();
+                    Mux::get().subscribe(move |n| tx.try_send(Item::Notif(n)).is_ok());
+                }
                 handler.process_one(decoded);
             }
             Ok(Item::WritePdu(decoded)) => {
