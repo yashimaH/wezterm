@@ -15,7 +15,8 @@ use wezterm_surface::SequenceNo;
 #[derive(Debug, Clone)]
 pub struct Screen {
     /// Holds the line data that comprises the screen contents.
-    /// Storage grows as lines scroll off the screen.
+    /// Storage grows as lines scroll off the screen, up to the size of
+    /// the viewport plus the scrollback.
     /// The last N lines are the visible lines, with those prior being
     /// the lines that have scrolled off the top of the screen.
     /// Index 0 is the topmost line of the screen/scrollback (depending
@@ -55,8 +56,12 @@ fn scrollback_size(config: &Arc<dyn TerminalConfiguration>, allow_scrollback: bo
     }
 }
 
-#[test]
-fn scrollback_storage_grows_on_demand() {
+#[cfg(test)]
+mod storage_test {
+    use super::*;
+
+    const SCROLLBACK: usize = 1_000;
+
     #[derive(Debug)]
     struct Config;
     impl TerminalConfiguration for Config {
@@ -64,18 +69,101 @@ fn scrollback_storage_grows_on_demand() {
             Default::default()
         }
         fn scrollback_size(&self) -> usize {
-            30_000
+            SCROLLBACK
         }
     }
-    let config: Arc<dyn TerminalConfiguration> = Arc::new(Config);
-    let mut size = TerminalSize::default();
-    let mut screen = Screen::new(size, &config, true, 0, config.bidi_mode());
-    assert_eq!(screen.lines.capacity(), size.rows);
-    size.rows += 1;
-    size.cols += 1;
-    screen.resize(size, CursorPosition::default(), 1, false);
-    assert_eq!(screen.lines.len(), size.rows);
-    assert!(screen.lines.capacity() < config.scrollback_size());
+
+    fn new_screen(size: TerminalSize) -> Screen {
+        let config: Arc<dyn TerminalConfiguration> = Arc::new(Config);
+        Screen::new(size, &config, true, 0, config.bidi_mode())
+    }
+
+    fn scroll(screen: &mut Screen, lines: usize) {
+        let region = 0..screen.physical_rows as VisibleRowIndex;
+        let bidi_mode = screen.config.bidi_mode();
+        for _ in 0..lines {
+            screen.scroll_up(&region, 1, 1, CellAttributes::blank(), bidi_mode);
+        }
+    }
+
+    #[test]
+    fn grows_on_demand() {
+        let mut size = TerminalSize::default();
+        let mut screen = new_screen(size);
+        assert_eq!(screen.lines.capacity(), size.rows);
+        size.rows += 1;
+        size.cols += 1;
+        screen.resize(size, CursorPosition::default(), 1, false);
+        assert_eq!(screen.lines.len(), size.rows);
+        assert!(screen.lines.capacity() < SCROLLBACK);
+    }
+
+    #[test]
+    fn stops_growing_at_the_limit() {
+        // Doubling from these sizes overshoots the limit by different amounts
+        for rows in [1, 24, 25, 30, 40] {
+            let mut screen = new_screen(TerminalSize {
+                rows,
+                ..Default::default()
+            });
+            scroll(&mut screen, rows + SCROLLBACK * 2);
+            assert_eq!(screen.lines.len(), rows + SCROLLBACK);
+            assert_eq!(screen.lines.capacity(), rows + SCROLLBACK);
+        }
+    }
+
+    #[test]
+    fn growth_is_amortized() {
+        let mut screen = new_screen(TerminalSize::default());
+        let mut capacities = vec![screen.lines.capacity()];
+        for _ in 0..SCROLLBACK {
+            scroll(&mut screen, 1);
+            capacities.push(screen.lines.capacity());
+        }
+        capacities.dedup();
+        assert!(capacities.len() < 10, "{capacities:?}");
+    }
+
+    #[test]
+    fn resize_keeps_a_full_screen_within_the_limit() {
+        for is_conpty in [false, true] {
+            let mut size = TerminalSize::default();
+            let mut screen = new_screen(size);
+            scroll(&mut screen, size.rows + SCROLLBACK);
+            let cursor = CursorPosition {
+                y: size.rows as VisibleRowIndex - 1,
+                ..Default::default()
+            };
+            for rows in [size.rows + 1, size.rows + 10] {
+                size.rows = rows;
+                screen.resize(size, cursor, 2, is_conpty);
+                scroll(&mut screen, rows);
+                assert_eq!(screen.lines.len(), rows + SCROLLBACK);
+                assert_eq!(screen.lines.capacity(), rows + SCROLLBACK);
+            }
+        }
+    }
+
+    #[test]
+    fn rewrapping_does_not_keep_excess_storage() {
+        let mut size = TerminalSize::default();
+        let mut screen = new_screen(size);
+        scroll(&mut screen, size.rows + SCROLLBACK);
+        let text = "x".repeat(size.cols);
+        for line in &mut screen.lines {
+            *line = Line::from_text(&text, &CellAttributes::blank(), 1, None);
+        }
+        let cursor = CursorPosition {
+            y: size.rows as VisibleRowIndex - 1,
+            ..Default::default()
+        };
+        size.cols /= 4;
+        screen.resize(size, cursor, 2, false);
+        // The next line that scrolls discards what no longer fits
+        scroll(&mut screen, 1);
+        assert_eq!(screen.lines.len(), size.rows + SCROLLBACK);
+        assert_eq!(screen.lines.capacity(), size.rows + SCROLLBACK);
+    }
 }
 
 impl Screen {
@@ -118,6 +206,20 @@ impl Screen {
 
     fn scrollback_size(&self) -> usize {
         scrollback_size(&self.config, self.allow_scrollback)
+    }
+
+    /// Makes room for `additional` lines in a screen of `physical_rows`.
+    /// VecDeque grows by doubling, which can reserve almost twice the lines
+    /// that we ever keep. Stop at the limit instead.
+    fn reserve_lines(&mut self, additional: usize, physical_rows: usize) {
+        let needed = self.lines.len() + additional;
+        let capacity = self.lines.capacity();
+        if needed > capacity {
+            let limit = physical_rows + self.scrollback_size();
+            // A resize can exceed the limit until the next line scrolls
+            let target = (capacity * 2).min(limit).max(needed);
+            self.lines.reserve_exact(target - self.lines.len());
+        }
     }
 
     fn rewrap_lines(
@@ -256,6 +358,10 @@ impl Screen {
         // If we resized wider and the rewrap resulted in fewer
         // lines than the viewport size, or we resized taller,
         // pad us back out to the viewport size
+        self.reserve_lines(
+            physical_rows.saturating_sub(self.lines.len()),
+            physical_rows,
+        );
         while self.lines.len() < physical_rows {
             // FIXME: borrow bidi mode from line
             self.lines.push_back(Line::new(seqno));
@@ -300,6 +406,10 @@ impl Screen {
             let required_num_rows_after_cursor =
                 physical_rows.saturating_sub(new_cursor_y as usize);
             let actual_num_rows_after_cursor = self.lines.len().saturating_sub(cursor_y);
+            self.reserve_lines(
+                required_num_rows_after_cursor.saturating_sub(actual_num_rows_after_cursor),
+                physical_rows,
+            );
             for _ in actual_num_rows_after_cursor..required_num_rows_after_cursor {
                 // FIXME: borrow bidi mode from line
                 self.lines.push_back(Line::new(seqno));
@@ -727,11 +837,18 @@ impl Screen {
         for _ in 0..to_remove {
             self.lines.remove(remove_idx);
         }
+        if to_remove > 0 {
+            // Rewrapping to a narrower width left us with more lines than we
+            // keep. We won't need that much storage again.
+            self.lines
+                .shrink_to(self.physical_rows + self.scrollback_size());
+        }
 
         if remove_idx == 0 && scrollback_ok {
             self.stable_row_index_offset += lines_removed;
         }
 
+        self.reserve_lines(to_add, self.physical_rows);
         for _ in 0..to_add {
             let mut line = if default_blank == blank_attr {
                 Line::new(seqno)
