@@ -2,7 +2,9 @@
 
 import csv
 import json
+import os
 import re
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -188,6 +190,36 @@ class CaptureTests(unittest.TestCase):
             with patch.object(bench.time, "perf_counter", side_effect=[0.1, 6]):
                 with self.assertRaisesRegex(TimeoutError, "result.json"):
                     bench.capture(proc, folder, 0, Mock(), 5)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Requires libproc")
+class MacCounterTests(unittest.TestCase):
+    def test_cpu_time_is_in_seconds(self):
+        import macos
+
+        with macos.counters(os.getpid()) as read:
+            first, start = read()["cpu_s"], bench.time.process_time()
+            while bench.time.process_time() - start < 0.3:
+                pass
+            # Without the timebase, Apple silicon would report 1/42 of this.
+            self.assertAlmostEqual(read()["cpu_s"] - first, 0.3, delta=0.1)
+
+    def test_footprint_follows_allocations(self):
+        import macos
+
+        with macos.counters(os.getpid()) as read:
+            before = read()
+            block = bytearray(b"x") * (64 << 20)
+            after = read()
+            self.assertAlmostEqual(after["private"] - before["private"], 64, delta=8)
+            self.assertGreaterEqual(after["peak_private"], after["private"])
+            del block
+
+    def test_missing_process(self):
+        import macos
+
+        with macos.counters(2**31 - 1) as read, self.assertRaises(OSError):
+            read()
 
 
 class ReportTests(unittest.TestCase):

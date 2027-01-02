@@ -1,4 +1,4 @@
-"""Measure a Windows WezTerm GUI in isolation and write a standalone HTML report."""
+"""Measure a WezTerm GUI on Windows or macOS in isolation and write a standalone HTML report."""
 
 import argparse
 import hashlib
@@ -23,6 +23,13 @@ KINDS = ("startup", "ascii", "ansi", "tui", "split", "probe", "switch", "title",
 SPAN_KINDS = ("switch", "title", "resize", "echo", "reload", "churn")
 # Unbounded buffering can exhaust the machine within one trial.
 MAX_PRIVATE_MIB = 4096
+MACOS = sys.platform == "darwin"
+# "private" holds the closest counterpart of Private Bytes on each platform.
+MEMORY_NAMES = ("Footprint", "RSS") if MACOS else ("Private", "WS")
+# The first one is the default. The macOS app bundle keeps ANGLE where the GUI
+# doesn't look for it, so CGL is what its users get.
+RENDERERS = ("cgl", "egl", "webgpu") if MACOS else ("egl", "wgl", "webgpu")
+GUI_NAME = "wezterm-gui" if MACOS else "wezterm-gui.exe"
 UNITS = {"ns": 1e-6, "µs": 1e-3, "ms": 1, "s": 1e3}
 
 
@@ -193,7 +200,8 @@ def capture(process, folder, start, read, timeout):
                 mem = read()
                 samples.append([now - start, mem["private"], mem["rss"]])
                 if mem["private"] > MAX_PRIVATE_MIB:
-                    raise RuntimeError(f"GUI Private Bytes exceeded {MAX_PRIVATE_MIB} MiB")
+                    name = "phys_footprint" if MACOS else "Private Bytes"
+                    raise RuntimeError(f"GUI {name} exceeded {MAX_PRIVATE_MIB} MiB")
             time.sleep(0.005 if not ready else 0.01)
         if marker == "ready.json":
             begin = time.perf_counter()
@@ -247,14 +255,17 @@ def workspace(timeout=10):
 
 
 def run(exe, case, args):
-    import windows
+    if MACOS:
+        import macos as host
+    else:
+        import windows as host
 
     spec = dict(case, seconds=args.seconds, renderer=args.renderer,
                 cycles=3 if args.quick else 10)
     env = {k: v for k, v in os.environ.items() if not k.startswith("WEZTERM_")}
     env["WT_PERF_SPEC"] = json.dumps(spec)
     env["WEZTERM_LOG"] = "warn,wezterm_gui::termwindow=debug"
-    with workspace() as folder, windows.desktop() as desktop:
+    with workspace() as folder, host.desktop() as desktop:
         tmp = str(folder)
         config = folder / "controller.lua"
         shutil.copyfile(HERE / "controller.lua", config)
@@ -269,11 +280,11 @@ def run(exe, case, args):
             with log.open("wb") as f:
                 start = time.perf_counter()
                 proc = subprocess.Popen(
-                    command, startupinfo=desktop, cwd=tmp, env=env,
+                    command, startupinfo=None if MACOS else desktop, cwd=tmp, env=env,
                     stdout=f, stderr=f, stdin=subprocess.DEVNULL,
                 )
                 try:
-                    with windows.counters(proc.pid) as read:
+                    with host.counters(proc.pid) as read:
                         result, period = capture(proc, folder, start, read, args.timeout)
                 finally:
                     (folder / "stop").touch()
@@ -311,7 +322,7 @@ def grid(text, low, high):
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--gui", type=Path, default=HERE.parents[1] / "target/release/wezterm-gui.exe")
+    p.add_argument("--gui", type=Path, default=HERE.parents[1] / "target/release" / GUI_NAME)
     p.add_argument("--baseline", type=Path, help="Also run this GUI before/after each case")
     p.add_argument("--output", type=Path, help="New HTML path (also writes .json and .csv)")
     p.add_argument("--quick", action="store_true", help="Small smoke test, not for comparisons")
@@ -325,7 +336,7 @@ def parse_args(argv=None):
                    help="Scrollback limits per pane (default 3500,30000)")
     p.add_argument("--seconds", type=int, help="Monitoring period per interactive case (default 5)")
     p.add_argument("--repeat", type=int, default=1, help="Paired runs, alternating order")
-    p.add_argument("--renderer", choices=("egl", "wgl", "webgpu"), default="egl")
+    p.add_argument("--renderer", choices=RENDERERS, default=RENDERERS[0])
     p.add_argument("--timeout", type=int, default=120, help="Per-trial timeout in seconds")
     p.add_argument("--list", action="store_true", help="List planned trials without launching a GUI")
     p.add_argument("--render", type=Path, help="Rebuild HTML and CSV from a previous JSON file")
@@ -404,8 +415,8 @@ def main(argv=None):
         except (OSError, ValueError) as exc:
             raise SystemExit(f"Cannot read {args.render}: {exc}") from exc
     else:
-        if sys.platform != "win32":
-            raise SystemExit("Running GUI trials requires Windows. --render works on any OS.")
+        if sys.platform not in ("win32", "darwin"):
+            raise SystemExit("Running GUI trials requires Windows or macOS. --render works on any OS.")
         for exe in builds.values():
             if not exe.is_file():
                 raise SystemExit(f"No GUI executable at {exe}. Build wezterm-gui or use --gui.")
@@ -429,8 +440,9 @@ def main(argv=None):
                 row = {"index": idx, "build": build, "repeat": rep}
                 try:
                     row.update(run(builds[build], case, args))
-                    print(f"  {row['speed']:.2f} ms  Private {row['private']:.1f} MiB  "
-                          f"WS {row['rss']:.1f} MiB", flush=True)
+                    print(f"  {row['speed']:.2f} ms  "
+                          f"{MEMORY_NAMES[0]} {row['private']:.1f} MiB  "
+                          f"{MEMORY_NAMES[1]} {row['rss']:.1f} MiB", flush=True)
                 except (OSError, RuntimeError, ValueError) as exc:
                     row["error"] = str(exc)
                     print(f"  FAILED: {exc}", file=sys.stderr, flush=True)
